@@ -21,7 +21,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { RoutingServiceAnalytics } from './routing-service-analytics.js';
 import { RoutingCapacityAnalytics } from './routing-capacity-analytics.js';
-import { loadOrCreateConfig, loadConfig, saveConfig, atomicConfigUpdate, getConfigPath, loadState, saveState, getStatePath, getLogPath, readGeneration, flushConfigWrites, flushStateWrites, saveStateUnbumped, writeCapacityDrain, readCapacityDrains, acknowledgeCapacityDrains } from './config.js';
+import { loadOrCreateConfig, loadConfig, saveConfig, atomicConfigUpdate, getConfigPath, loadState, saveState, getStatePath, getLogPath, readGeneration, flushConfigWrites, flushStateWrites, writeCapacityDrain, readCapacityDrains, acknowledgeCapacityDrains } from './config.js';
 import { setEventLogPath, installConsoleMirror, setConsoleStdoutSuppressed, setConsoleNonBlocking, reassertConsoleNonBlocking, subscribeEventLog, appendEventLog, printFatal } from './event-log.js';
 import { codexPoolEndpoint, sendLoginToPool, planCliLogin, resolveUsablePools } from './cloud-login.js';
 import { fetchRemoteStatus } from './pool-link.js';
@@ -51,7 +51,7 @@ net.setDefaultAutoSelectFamilyAttemptTimeout(
 );
 import { Prober } from './prober.js';
 import { CapacityLedger } from './capacity-ledger.js';
-import { loginOAuth, fetchProfile, refreshAccessToken, isTokenExpiringSoon, tokenFingerprint, isLoginCancelled, sameAccountIdentity, sameUser, organizationUnknownMatch, resolveOrganizations } from './oauth.js';
+import { loginOAuth, fetchProfile, refreshAccessToken, isTokenExpiringSoon, tokenFingerprint, isLoginCancelled, sameAccountIdentity, knownDifferentOrg, sameUser, organizationUnknownMatch, resolveOrganizations } from './oauth.js';
 import { TUI, writeTerminalSync, reclaimRawModeLogged, whenTerminalCaughtUp } from './tui.js';
 import { createTerminalModeSwitcher } from './terminal-mode.js';
 import { RestartController } from './restart-controller.js';
@@ -1526,6 +1526,11 @@ async function serverWorkerCommand() {
     server.closeIdleConnections?.();
   };
 
+  // Fork-only (the native app saves settings through the control service). Upstream retired its
+  // nameMatches helper; this is the same rule it had: same identity, else same name unless the two
+  // are known to be different organizations.
+  const sameAccountOrName = (a, diskAcct) =>
+    sameAccountIdentity(a, diskAcct) || (a.name === diskAcct.name && !knownDifferentOrg(a, diskAcct));
   const persistLiveConfig = () => atomicConfigUpdate(async diskConfig => {
     diskConfig.routing = {
       mode: config.routing?.mode || 'automatic',
@@ -1549,7 +1554,7 @@ async function serverWorkerCommand() {
     }
     diskConfig.accounts = config.accounts.map(a => {
       const am = accountManager.accounts.find(candidate =>
-        sameAccountIdentity(candidate, a) || nameMatches(candidate, a)
+        sameAccountIdentity(candidate, a) || sameAccountOrName(candidate, a)
       );
       const live = am ? {
         ...a,
@@ -1558,7 +1563,7 @@ async function serverWorkerCommand() {
         expiresAt: am.expiresAt,
       } : a;
       const diskAcct = diskConfig.accounts.find(
-        d => sameAccountIdentity(d, a) || nameMatches(d, a)
+        d => sameAccountIdentity(d, a) || sameAccountOrName(d, a)
       );
       return diskAcct ? { ...diskAcct, ...live } : live;
     });
