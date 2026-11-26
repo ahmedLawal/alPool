@@ -16,6 +16,15 @@
 
 ---
 
+## 2026-11-22 — dashboard: rename "link drops" → "slow connection(s) to cloud" (user-facing label only)
+
+Owner could not tell what "2 link drops" meant (2026-11-22); every cloud row showed
+them at once because the Mac→cloud Wi-Fi tunnel was flapping. Renamed the TUI row
+suffix and the `maxpool status` window text to the owner's wording "slow connection(s) to cloud" — same counter
+(`last15m.linkFailed`), same yellow, same exclusion from "failed". Internal field
+names and log strings keep `link drop`; tests updated to the new wording.
+Branch: fix/cloud-drops-label.
+
 ## Current focus
 
 Ahmed's personal fork is branded alPool. The executable is `alpool`, the personal
@@ -66,10 +75,125 @@ install).
 - `crossProviderFallbackPolicy: when-exhausted` still in config.json — inert
   (routingMode takes precedence), cleaned up on next `f` key cycle.
 
+MaxPool serves Claude Code and native Codex. The account analytics change adds cache measurements by account and provider and an operator-only subscription view.
+
 ---
 
 ## Decisions
 
+### 2026-11-26 · Status line knows the real model for turns served through a linked pool
+
+A pool that serves a turn on a GLM, Kimi or Codex row now names the provider and the model it sent upstream in two response headers, `x-maxpool-served-provider` and `x-maxpool-served-model`. The client-visible model echo is still normalized to the requested Claude name. A pool that only relays the turn over a pool link reads those headers, takes the reply id from the relayed bytes (`message_start` for a stream, the head of a JSON body otherwise), and records the route, so `GET /maxpool/last-route` answers for link-served replies too. Before this, every link-served GLM turn answered 404 and Claude Code's status line fell back to the requested Claude name ("Opus 5.5"). A relaying pool talking to an older serving pool gets no model header and records nothing, the old behaviour. When the serving pool's keep-alive already committed the headers (a slow provider first byte past the stream-forward grace, about 1 in 10 live GLM turns on 2026-11-26), it carries the same two values in one keep-alive-shaped `ping` event (`maxpool_served: {provider, model}`) written before the first real byte; clients ignore pings, and the relaying pool reads it. Covered by `test/last-route-via-pool-link.test.js` (real laptop pool → real linked pool → z.ai stub; a local-row control).
+
+### 2026-11-21 · Release is verified by CI, not by a local test run
+
+`scripts/release.sh` no longer runs the test suite or lint on the releasing machine. It refuses unless the checked-out branch IS main (a detached HEAD or a side branch at main's tip would let `npm version` bump and push that branch with its `v*` tag, publishing a version that is not on main and wedging main's next release on the tag). It then fetches the remote and refuses unless local HEAD EQUALS remote main (a commit already pushed to main: `ci.yml` only runs on pushes to main and `v*` tags, so an unpushed or ahead commit can never have a CI run that counts and is refused at once as AHEAD), which prevents the stale-copy release that published v1.24.120 without PR 14. It then requires the GitHub CI push run (`ci.yml`, jobs `test` and `ci-gate`) to have concluded success for the exact HEAD commit ON `main` (the run's head branch must be main, so a side branch at main's tip cannot lend its CI result; the base branch is fixed to `main`, no env override), waiting up to `RELEASE_CI_CEILING` seconds (default 1800) and refusing when the run failed or never appeared; `gh` must be installed and logged in (the auth check is scoped to the ACTIVE account, so a stale second login cannot block a release), every short `gh` call runs under `timeout` when available (`RELEASE_GH_TIMEOUT`, default 60s) while the post-push wait for the Publish workflow has its own ceiling (`RELEASE_WATCH_TIMEOUT`, default 1800s), and any `gh` error stops the release immediately with its own message. The CI proof is for the commit BEFORE the bump — the bump adds only `package.json` and `CHANGELOG.md`, no runtime code — and ci.yml runs again on the pushed tag itself. The sync check is repeated right before the version bump (main can move during the CI wait) and the push is `--atomic`; a failed bump prints the exact undo commands (delete only the tags this attempt created — the `v*` list is snapshotted before the bump — and reset to the pre-bump commit), and a failed or killed push first tells the operator to check `git ls-remote --tags` (a tag already on the remote means the release happened: do not undo) so the operator never pushes an untested bump to main. The new version is read from `package.json` after the bump, not captured from npm's stdout. The GitHub repo used for the CI proof is derived from the release remote's push URL (a github.com URL only — other hosts and unparseable URLs are refused; `MAXPOOL_GH_REPO` may only confirm it). Lint stays in CI only. The checks live in `scripts/release-guards.sh`; `scripts/tests/release-guards.test.sh` covers them with a stubbed `gh` that feeds raw JSON through the real `jq`, plus throwaway git repos, and runs in the CI `test` job. A manual tag push or `publish.yml` dispatch skips these checks, as before. Every other release stage is unchanged.
+
+### 2026-11-21 · Headroom headline: are the accounts keeping up right now
+
+The overview shows a Headroom line under Moves, and Activity analytics → Routing opens with "Headroom now". Both read the router's own hold of requests (the existing wait start/end around the queue and the sticky-busy wait), never upstream latency, from a 15-minute in-memory ring of origin-only requests. A forwarded hop is not a second arrival and never counts as pending; retries accrue to one request. Native Codex has no queue and refuses at once, so its pressure shows as refusals. Counts are requests, not sessions.
+
+State is Keeping up, Getting tight or Short of accounts. Tight: 2% or more of requests waited over 250 ms, any refusal, a request held 5s or more, or the p95 of waited requests over 5s. Short: 10% or more waited over 250 ms, 5% or more refused, or a request held 30s or more. Shares and the p95 only count with at least 20 requests in the window and at least 3 waits over 250 ms, so one trivial wait cannot decide the headline; below that only a held request or a refusal escalates (a hold of 5s or more or any refusal is tight, 30s or more is short) and everything else reads "little traffic". A hold is timed from the request's first wait, through the retry gaps of the sticky-busy loop; a request served for more than 10s and held again is a new hold. The window is whole minutes and keeps the minute holding its cutoff, so figures can be up to a minute older than the 15-minute label; after a restart or a gap in observation (sleep, outage) the window starts empty and the label shows how much has actually been watched. "Refused after waiting" counts requests that waited and then ended in a capacity refusal, whatever the cause. Measured healthy load (20 hours, 46,281 requests): 0.1% waited, at most 0.8% in any hour, 99.97% within five seconds. The bands are provisional until a saturated sample exists. No extra upstream probes or routing changes; no session identifiers leave the worker. A linked worker reports its own state in the same `routingAnalytics.recent` field, coerced to numbers and known states when read; the headline shows the worst fresh one, its age when over a minute, and how many workers report no headroom.
+
+### 2026-11-21 · Maxbar excluded Wi-Fi networks
+
+Maxbar chose backup Wi-Fi from every remembered network in range, skipping only a temporary cooldown, so a car network that joins without internet could be retried. It now has a saved exclusion list (menu, manual add for a network not in range) that filters every automatic or backup pick, re-checked just before joining. An exclusion never disconnects the Mac by itself, but outage handling can still move it off a dead network; with only excluded networks in range Maxbar falls through to the phone hotspot (Auto-join on, outage persists, Stay awake on, hotspot name set). It does not touch macOS's own auto-join, so macOS can rejoin an excluded network on its own, including after Maxbar's own Wi-Fi off/on cycles; turning off Auto-Join for that network in System Settings is the way to stop it. The list is capped at 256 and a damaged saved entry is skipped and logged, never emptying the rest. CI on a macOS runner runs the unit checks and an ad-hoc-signed build; the selection has not yet been tried against a real car network or a real radio.
+
+### 2026-11-20 · Reduce repeated analytics work
+
+The routing status reader asks for hourly data only when building its seven-day daily series. The complete hourly timeline remains available to other snapshot readers. Native Codex resolves the turn metadata once per request. A completion reuses the same wait bin and token counts for the worker and account, and a releasing worker retains one baseline for all three accounting stores.
+
+### 2026-11-20 · Quota attribution after a worker handoff
+
+Late coverage can establish that an unused window had no observed demand. A late request from a retiring worker can retract that conclusion. MaxPool saves corrections with the quota cycle so they survive the shorter demand-history retention. The terminal and status report share one demand summary across accounts. A malformed handoff stays on disk under its original ID and is retried when the file changes. Transient failures continue to retry.
+
+### 2026-11-20 · Measure routing outcomes at ingress and quota expiry at the holder
+
+Activity analytics opens routing with `v` then `r`. It reports terminal inference outcomes and router-controlled wait. Native and translated requests share the five-second queue budget. A forwarded hop is visible to the receiving account without adding another external arrival. Each worker reports its own observations and coverage through the versioned `routingAnalytics` field of the existing status response. The terminal can select an individual worker.
+
+Unused quota is a conservative estimate from peak observed utilization in each natural window. It requires a fresh paired vendor reading near the reset, including on idle accounts. Confirmed session-only z.ai plans use their five-hour window. The distinction between no observed demand, eligible demand served elsewhere and incomplete evidence matters when sizing subscriptions. Historical service or end-of-window readings cannot be reconstructed from cache totals. The six-request default protects forwarded requests that bypass ordinary admission. New-placement measurement keeps established conversations and cache ownership intact.
+
+During a rolling upgrade a legacy worker's unexpired five-hour reading continues to protect the account until an authoritative usage probe identifies its scope or the window expires. A request's explicit active meter determines which named quota can supply its retry time. Exhaustion on another model cannot lengthen that wait.
+
+### 2026-11-20 · Import historical cache data once per worker
+
+The first migration imports the old name-based hours into the accounts known at the time. An unmatched or ambiguous name is omitted from historical attribution, even if a matching name appears later, because later reuse cannot establish who served the old requests. Later identity and provider changes use owner-keyed observations. Imported hours from 1.24.116 have no source aliases or request IDs. Their affected windows carry an estimate warning. The original counters are preserved.
+
+### 2026-11-20 · Account analytics and private subscription terms
+
+Cache percentages divide cache-read tokens by all input tokens, including cache writes. Accounts shows the last three hours. Activity analytics provides one hour, one day, one week and all measured history. Each worker counts the requests it served locally. A linked viewer uses the serving worker’s summaries. Codex reports cached tokens as part of input and the two request adapters normalize that once.
+
+Price, billing period and next renewal come from the operator’s private registry or a supported provider reading. A linked worker shares usage measurements. Commercial terms stay with the operator who has their source. Missing records are displayed as unknown. Subscription prices are distinct from metered usage and invoice charges.
+
+### 2026-11-19 · Local terminal request cap
+
+The local proxy checks the full terminal UUID and resolved caller before admitting a message. Operators can arm an existing terminal for a bounded task. Each incoming client attempt consumes one slot even when its eventual request fails. Slots persist across worker restarts. Cloud retries inside that request, generated tokens, and subscription quota use require separate measurement.
+
+### 2026-11-19 · Account configuration writes
+
+Claude browser login matches only Claude OAuth accounts. Another provider can keep the requested name and grant while the new Claude account gets a distinct label. Local CLI enrollment updates the latest locked config, and terminal account actions apply the selected row and fields so concurrent enrollment, credential rotation, and deletion survive.
+
+### 2026-11-19 · Cache dashboard at terminal width
+
+Show a named pair of 15-minute and 24-hour cache hit rates for Claude, GLM, and Codex when provisioned. A dash marks an idle or unmeasured window. Routing details show per-provider misses on their own line, and `maxpool status` keeps the existing quota-burn wording.
+
+### 2026-11-24 · Codex sessions use the shared provider fallback by default
+
+Every Codex account reached its weekly limit, and 187 Claude Code conversations that had started on Codex received "try again in about 5d" while Claude accounts had room. Codex was the only provider whose sessions were pinned by default (decision #10 below gave no reason beyond the default). Codex now defaults to `cross-provider`, like Claude, GLM and Kimi; the existing transcript-compatibility checks and `crossProviderFallbackPolicy` apply unchanged. `scheduler.providers.codex.sessionRouting: "same-provider"` (Routing menu **o**) restores the pin.
+
+### 2026-11-19 · Codex prompt cache from Claude Code
+
+The Codex Messages adapter sends stable Claude Code system text as the first developer input and drops the per-request Anthropic billing header. The native transport gives OpenAI matching prompt and session cache keys scoped to the authenticated caller, Claude Code thread and agent, serving account and resolved model. The dashboard continues to measure upstream cache-read tokens over total input tokens.
+
+### 2026-11-19 · Desktop Claude Pool opt-in
+
+Maxbar writes the Claude desktop Pool selection alongside its proxy settings. The loopback gate uses it to default unprofiled requests to `all`. Direct removes the opt-in. Explicit client and operator profiles keep precedence, and other gates retain the Claude default.
+
+### 2026-11-19 · Provider cache and move summaries
+
+The terminal displays separate Cache and Moves lines. Cache pairs each provider's 15-minute and 24-hour hit rates, including Codex. The 24-hour readings survive a restart. Routing and `maxpool status` show per-provider miss tokens. Move totals include Codex and preserve held-session release reasons from linked accounts.
+
+### 2026-11-19 · Native Codex clients in Maxbar
+
+The independent Codex routing switch uses the client's version-checked configuration service and a loopback Responses endpoint. The Mac's owner key authenticates the client. The scheduler selects a locally owned native account and binds subsequent requests to that identity for provider-owned state. Desktop and CLI share the model catalog, compaction and standalone search routes. Claude Code continues to use its Messages route.
+
+### 2026-11-19 · Codex reset inventory
+
+OpenAI reports separate counts for unused and currently applicable credits. Accounts shows the balance of unused credits, following the Codex CLI. Reset details lists unspent, unexpired credits supported by the plan. The optional usage-summary applicability count can stay zero as usage rises. At the weekly policy threshold, check the individual credit and use OpenAI’s redemption verdict. A decline leaves the credit banked. Free-credit policy and local opt-in are independent of this display.
+
+### 2026-11-19 · Codex account display
+
+Use the signed-in email as the default local account name. Reserve the Fable quota column for Anthropic rows. The dashboard summarizes cache hits by provider, with detailed counters available in Routing and `maxpool status`.
+
+### 2026-11-19 · #10 — Native Codex provider behind Claude Code
+
+**Context.** The first pilot used the app-scoped ChatGPT plan grant. Native
+Codex login also exposes live quota, reset inventory, and model entitlements.
+
+**Decision.** Reuse the TeamClaude native quota and reset interfaces and the
+tested CLIProxyAPI Responses wire behavior in MaxPool's provider adapter.
+The first serving provider of each Claude Code session controls its existing
+provider-stickiness option. Codex stays pinned by default, with account
+rotation and class-aware model selection within that family.
+
+**Consequences.** Native Codex and the pilot's original grant have separate
+credential/transport paths. Codex free reset automation is independently
+opt-in. Stage on a separate port and verify before changing the normal local
+package or enrolling a local account.
+
+### 2026-11-19 · #9 — ChatGPT plan usage behind Claude Code
+
+**Context.** Quota exhaustion needs a new provider on the existing `cc` path,
+including cloud account onboarding and Remote Control sessions.
+
+**Decision.** Add Sign in with ChatGPT to MaxPool and stream OpenAI Responses
+as Claude Messages. Use the existing linked-pool account handoff. Set the
+default session policy for ChatGPT to same provider, configurable per provider
+or pool-wide. Preserve the client-owned tool loop and the original transcript.
+
+**Consequences.** ChatGPT accounts can serve `cc all` traffic and rotate among
+eligible accounts. Verification needs both the Claude Code tool round trip
+and a real ChatGPT plan authorization before enabling it on the live pool.
 ### 2026-11-16 · #31 — The app tolerates `quota: null` on pool-benched rows
 
 **Context:** Minutes after the fork's first unattended self-update to

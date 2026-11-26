@@ -5,6 +5,241 @@ All notable changes to maxpool are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.24.126] - 2026-11-26
+
+### Fixed
+
+- Last-route also answers for slow link-served GLM turns
+
+## [1.24.125] - 2026-11-26
+
+### Fixed
+
+- Last-route answers for GLM/Kimi turns served through a linked pool
+
+## [1.24.124] - 2026-11-24
+
+### Changed
+
+- Log heartbeat hedge outcomes with HTTP status and winner
+- Label hedge outcome by why the attempt launched, not by connection kind
+- Compare hedge-outcome lines from the tag, past the gate's timestamp
+- A Codex session pin must not outlive every Codex account's weekly limit
+- A Codex session with no servable Codex account continues on Claude
+- Sticky-provider tests opt into same-provider explicitly
+- Construct the sticky Codex policy the snapshot tests exercise
+- The restored manager also opts into sticky Codex routing
+- The takeover handoff test opts into sticky Codex routing
+- Codex-origin session continues on Claude by default when Codex is out
+
+### Fixed
+
+- Release a Codex session pin while every Codex account is out for days
+- Codex sessions use the shared provider fallback by default
+
+## [1.24.123] - 2026-11-22
+
+### Changed
+
+- Pin heartbeat-stall retry, loopback pool survival on net-evac, scoped idle sweep
+- Pin heartbeat hedge, 12.5s deadline, scoped/debounced sweep, long-poll exemption
+- Pin council findings - hedge replacement, held non-2xx, stall sweep, fresh hedge socket, plist ExitTimeOut, seam opt-in
+- Pin delta-round findings - held attempt teardown, held body delivery, attempt-1 replacement, spawn-type check
+- Pin merge-head council findings - loop-lag stall race, final 4xx delivery, create-status parse, install pre-check
+- Pin the final delta - DEST untouched on pre-check failure, no hedge beside a scheduled retry
+- Rename dashboard 'link drops' label to 'slow cloud'
+- Use the owner's exact wording: 'slow connection(s) to cloud'
+
+### Documentation
+
+- Deploy comment names the real reload path; install test goes behavioural
+
+### Fixed
+
+- Keep Remote Control heartbeats alive through network blips and CPU starvation
+- Council round - keep pursuing a 2xx heartbeat, opt-in evac seam, safe reload
+- Delta round - tear down the held attempt, wait for its body, replace a dead attempt 1, verify spawn type
+- Merge-head council - no hedge/sweep on a late stall timer, final 4xx at once, create-status parse, install pre-check
+- Final delta - verify the plist before it replaces the installed one; no hedge beside a scheduled retry; monotonic lag clock
+
+## [1.24.122] - 2026-11-21
+
+### Added
+
+- Saved exclusion list for automatic Wi-Fi selection
+- Headroom headline and analytics for request wait vs capacity
+
+### Changed
+
+- Build and test Maxbar on macOS
+- Drive the headroom fixture ledger from the controlled clock so all 35 requests stay in window
+- Drive the quiet-Headroom span test from one clock
+- Check exhausted accounts with confirmed empty reset inventory once a day
+- Document daily exhausted-account inventory check in README
+- Anchor the daily empty-inventory check on the older of listing and usage success
+- Pin the restored-listing guard, bound skewed clocks, pace stale disabled accounts, plainer wording
+- Share the weekly-idle gate, keep restored non-empty listings pending, split README wake triggers
+- Require synced main and CI success for HEAD instead of local tests
+- Release guards: review round 1 fixes
+- Release guards: review round 2 fixes
+- Release guards test: clear bash's command hash after removing the timeout stub
+- Publish watch gets its own ceiling; CI proof must be main's run; precise recovery hints
+- Run from repo root, push the full branch ref, gate the push-undo on a successful empty check
+
+### Fixed
+
+- Review round 1 for Wi-Fi exclusions
+- Review round 2 for Wi-Fi exclusions
+- Headroom headline respects the 20-request minimum, honest window, help text and labels
+- Headroom headline ignores trivial waits, times holds from the first wait, and coerces linked-worker figures
+
+## [1.24.121] - 2026-11-20
+
+### Changed
+
+- Reduce repeated work in routing analytics
+- Cover shutdown intent across legacy and modern worker takeover
+- Distinguish clean shutdown from Linux Node PTY teardown
+
+## [1.24.119] - 2026-11-20
+
+### Fixed
+
+- Bound quota retries and preserve valid waits through worker takeover
+
+## [1.24.118] - 2026-11-20
+
+### Added
+
+- Measure routing service and unused quota at natural resets
+
+### Changed
+
+- Verify released worker reaping and cold restart by IPC events
+
+### Fixed
+
+- Preserve shadow identity across compaction and support CI runtime
+- Attribute pin refusals and buffered stream errors to their real outcomes
+- Keep placement telemetry failures off the routing path
+- Preserve quota protections and replay worker drains exactly once
+- Keep supervising when a released worker exits during takeover
+- Reconcile late quota evidence and retain malformed worker drains
+- Honor operator shutdown during worker takeover
+
+## [1.24.117] - 2026-11-20
+
+### Changed
+
+- Pin migration state and historical coverage across upgrades
+
+### Fixed
+
+- Import legacy hourly usage once across account changes
+- Mark historical imports with unknown source ownership as estimates
+
+## [1.24.116] - 2026-11-20
+
+### Added
+
+- Show account cache and private subscription details in activity analytics
+
+### Changed
+
+- Preserve held reset decisions while quota reads are deferred
+- Verify terminal cleanup precedes asynchronous drain on exit
+
+### Fixed
+
+- Include unassigned historical usage in linked provider totals
+- Retain the newest usage when link reports share a timestamp
+- Preserve configured display names in capacity and activity
+
+## [1.24.115] - 2026-11-19
+
+### Added
+
+- Cap client requests for a selected local terminal
+
+### Changed
+
+- Schedule exhausted Claude quota checks by account and report owner timing
+- Back off full weeks with no grants and allow an owner-requested recheck
+- Keep the Claude weekly check indicator scoped to Claude on the released pool
+- Verify named and legacy cap scope across retries
+- Fix the four baseline lint fixtures that block the terminal-cap checks
+
+### Fixed
+
+- Disarm a terminal cap with a missing run directory
+
+## [1.24.114] - 2026-11-19
+
+### Added
+
+- Route Claude Code through ChatGPT subscriptions
+- Route Claude Code through native Codex subscriptions
+- Show automatic reset preference in MaxPool account details
+- Switch Codex between MaxPool and Direct
+- Route native Codex clients through local MaxPool
+
+### Changed
+
+- Align release checks with supported Node versions
+- Cover Codex quota ownership and banked reset routing
+- Support Claude Code web tools on native Codex accounts
+- Honor Codex web search limits and blocked domains
+- Keep web search caps across Messages tool continuations
+- Clarify cache and quota reporting for local Codex accounts
+- Select the all-provider profile when Maxbar enables pool routing
+- Revert "Select the all-provider profile when Maxbar enables pool routing"
+- Compare local prereleases against the full numeric patch before auto-updating
+- Verify banked resets wait for weekly need and provider eligibility
+- Split the efficiency line into Cache (health, 15m + restart-safe 24h) and Moves (causes + hold-reason split)
+- Align TUI/CLI efficiency tests with the two-line Cache/Moves split
+- Drop five dead symbols the newer eslint flags (pre-existing on main)
+- Thread-id harness must consume the POST body (req.resume), not drop the listener
+- Protect Codex credentials during team pool enrollment
+- Invalidate superseded Codex reset inventory after confirmed redemption
+- Allow a local alternate Claude gateway port in Maxbar
+- Preserve Claude Code prompt cache affinity on native Codex
+- Verify automatic updates enter the refresh-safe restart path
+- Preserve request classification when optional client headers are absent
+- Await title sync requests and release fixture servers on failure
+- Show serving Codex effort in the Claude Code status line
+- Preserve dashboard cache slots and status wording from PR 8
+- Adopt the outgoing Claude session provider pins before serving a takeover
+- Carry unanswered sticky-provider first turns through the release boundary
+- Check Codex miss tokens in Routing details
+- Isolate Claude login and TUI account writes by provider
+- Restore legacy Claude cap edits and shared identity matching
+
+### Documentation
+
+- Explain independent Claude and Codex routing in Maxbar
+
+### Fixed
+
+- Handle ChatGPT plan streams in the isolated provider pilot
+- Report unavailable Codex routes accurately
+- Follow stable Codex clients for model discovery
+- Allow time for interactive Codex sign-in
+- Reuse MaxPool's weekly reset policy for Codex
+- Scope the reset toggle to the selected Codex account
+- Show actionable Codex resets and honor desktop pool routing
+- Keep dashboard favicon requests out of the inference queue
+- Show the banked Codex reset balance even while usage is low
+- Preserve a rotated Codex grant during config sync
+- Cap standalone web searches in each Messages request
+- Reserve Anthropic recovery probes for Claude accounts
+- Keep Codex token refresh bound to its account
+- Use shared account identity check during token refresh
+- Follow Codex credit inventory and redemption verdict at weekly limits
+- Recover OAuth refreshes from identity and disk races
+- Scope Claude desktop pool routing to Maxbar opt-in
+- Preserve Codex ownership and refresh continuity during handoff
+- Serialize config writes across local login and refresh processes
+
 ## [1.24.112] - 2026-11-19
 
 ### Changed

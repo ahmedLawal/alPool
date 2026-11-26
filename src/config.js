@@ -1,10 +1,13 @@
-import { readFile, writeFile, mkdir, rename, chmod, unlink } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, rename, chmod, unlink, lstat, stat, realpath, readdir, rmdir } from 'node:fs/promises';
 import { DEFAULT_PEAK_PROVIDERS, mergePeakDefaults } from './peak-window.js';
 import { existsSync } from 'node:fs';
-import { join, dirname } from 'node:path';
+import { basename, join, dirname } from 'node:path';
 import { homedir } from 'node:os';
 import { randomBytes } from 'node:crypto';
 import { copyFile } from 'node:fs/promises';
+import { performance } from 'node:perf_hooks';
+import { setTimeout as delay } from 'node:timers/promises';
+import { InvalidCapacityDrain, parseCapacityDrain } from './capacity-drain.js';
 import { SCHEMA_VERSION as CAPACITY_SCHEMA_VERSION } from './capacity-ledger.js';
 
 export function getConfigPath() {
@@ -187,8 +190,7 @@ export function createDefaultConfig() {
   };
 }
 
-export async function loadConfig() {
-  const path = getConfigPath();
+export async function loadConfig(path = getConfigPath()) {
   let raw;
   try {
     raw = await readFile(path, 'utf-8');
@@ -268,8 +270,90 @@ async function atomicWrite(path, content) {
   }
 }
 
-export async function saveConfig(config) {
-  await atomicWrite(getConfigPath(), JSON.stringify(config, null, 2) + '\n');
+// A draining worker may finish after the new worker has written several times.
+// Hand its increments to the single active writer in an atomic private file.
+// The applied id is committed with the counters before the file is removed.
+export async function writeCapacityDrain(delta, statePath = getStatePath()) {
+  if (!Object.keys(delta.accounts).length && !Object.keys(delta.owners).length && !delta.routingService && !delta.routingCapacity) return;
+  const id = randomBytes(12).toString('hex');
+  await atomicWrite(join(statePath + '.drains', id), JSON.stringify(delta));
+}
+
+// Retain the original file and receipt IDs for repairs. A rejected file revision
+// costs only a stat per poll, and a worker restart revalidates it once.
+const rejectedDrainFiles = new WeakMap();
+
+export async function readCapacityDrains(ledger, statePath = getStatePath(), { routingService, routingCapacity } = {}) {
+  const dir = statePath + '.drains';
+  let rejected = rejectedDrainFiles.get(ledger);
+  if (!rejected) {
+    rejected = new Map();
+    rejectedDrainFiles.set(ledger, rejected);
+  }
+  // A concurrent reader can consume a newly published ID while readdir is in
+  // flight. Its receipt must survive until a later directory snapshot.
+  const previous = [ledger.appliedDrains, routingService?.appliedDrains, routingCapacity?.appliedDrains, rejected]
+    .filter(Boolean).map(receipts => [receipts, [...receipts.keys()]]);
+  let files;
+  try { files = await readdir(dir); }
+  catch (e) {
+    if (e.code !== 'ENOENT') {
+      console.error('[Maxpool] Could not read released worker capacity directory:', e.message);
+      return [];
+    }
+    files = [];
+  }
+  const ids = files.filter(name => /^[a-f0-9]{24}$/.test(name));
+  // A crash after deletion may leave an already-consumed id in the state.
+  const present = new Set(ids);
+  for (const [receipts, known] of previous) {
+    for (const id of known) if (!present.has(id)) receipts.delete(id);
+  }
+  for (const id of ids) {
+    if (ledger.appliedDrains.has(id)) continue;
+    let revision;
+    try {
+      const path = join(dir, id);
+      const info = await stat(path, { bigint: true });
+      revision = [info.dev, info.ino, info.size, info.ctimeNs, info.mtimeNs].join(':');
+      if (rejected.get(id) === revision) continue;
+      const delta = parseCapacityDrain(await readFile(path, 'utf8'));
+      // Every store checkpoints its own progress. The legacy ledger receipt is
+      // written last and acknowledges the complete drain in the shared state file.
+      if (delta.routingService) {
+        if (!routingService) throw Error('Routing service store unavailable');
+        routingService.mergeDrain(delta.routingService.before, delta.routingService.after, id);
+      }
+      if (delta.routingCapacity) {
+        if (!routingCapacity) throw Error('Routing quota store unavailable');
+        routingCapacity.mergeDrain(delta.routingCapacity, id);
+      }
+      if (delta.routingService) routingCapacity?.reconcileDemand(delta.routingService.after, routingService);
+      ledger.applyDrain(delta, id);
+      rejected.delete(id);
+    } catch (err) {
+      if (err instanceof InvalidCapacityDrain) {
+        if (rejected.get(id) === revision) continue; // another poll already reported this revision
+        rejected.set(id, revision);
+        console.error(`[Maxpool] Retained malformed capacity drain ${id}; waiting for a corrected file:`, err.message);
+      } else {
+        console.error('[Maxpool] Could not read released worker capacity:', err.message);
+      }
+    }
+  }
+  return ids.filter(id => ledger.appliedDrains.has(id));
+}
+
+export async function acknowledgeCapacityDrains(ledger, ids, statePath = getStatePath()) {
+  for (const id of ids) {
+    try { await unlink(join(statePath + '.drains', id)); }
+    catch (e) { if (e.code !== 'ENOENT') throw e; }
+    ledger.appliedDrains.delete(id);
+  }
+}
+
+export async function saveConfig(config, path = getConfigPath()) {
+  await atomicWrite(path, JSON.stringify(config, null, 2) + '\n');
 }
 
 /** Load runtime state (regenerable). Returns null if missing or unreadable —
@@ -338,23 +422,6 @@ async function guardCapacitySchema(path, nextState) {
 
 let _stateWriteChain = Promise.resolve();
 
-/**
- * Amended state write at an UNCHANGED generation (drain-exit capacity merge-flush).
- * saveState always bumps `_generation`; a released worker amending the file the NEW
- * lease-holder owns must NOT bump it, or the holder's `stateGeneration` is stale from
- * that instant and every guarded periodic write is refused for its entire tenure.
- * Serialized onto the same write chain; NEVER used for ordinary state updates.
- */
-export function saveStateUnbumped(state, generation) {
-  const run = async () => {
-    await guardCapacitySchema(getStatePath(), state);
-    await atomicWrite(getStatePath(), JSON.stringify({ ...state, _generation: generation }, null, 2) + '\n');
-  };
-  const result = _stateWriteChain.then(run, run);
-  _stateWriteChain = result.then(() => {}, () => {});
-  return result;
-}
-
 export function saveState(state, { expectedGeneration = null } = {}) {
   // Serialize state writes (a 60s interval flush can otherwise race the final
   // baton flush, read the same on-disk generation, and double-write).
@@ -385,11 +452,89 @@ let _configWriteChain = Promise.resolve();
  *  token can't be left unwritten when the new worker boots from disk (M3). */
 export const flushConfigWrites = () => _configWriteChain;
 
+const CONFIG_LOCK_TIMEOUT_MS = 5000;
+
+async function canonicalConfigPath() {
+  const configured = getConfigPath();
+  await mkdir(dirname(configured), { recursive: true });
+  const path = join(await realpath(dirname(configured)), basename(configured));
+  try { return await realpath(path); } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    // A new file has no realpath yet. A broken symlink is different: do not
+    // replace the symlink or take a different lock from its eventual target.
+    const entry = await lstat(path).catch(missing => {
+      if (missing.code !== 'ENOENT') throw missing;
+    });
+    if (entry?.isSymbolicLink()) throw error;
+    return path;
+  }
+}
+
+async function removeConfigLockOwner(directory, marker) {
+  await unlink(join(directory, marker)).catch(error => {
+    if (error.code !== 'ENOENT') throw error;
+  });
+  await rmdir(directory).catch(error => {
+    // A contender may already have replaced the empty directory with its
+    // own nonempty one. The unique marker above never removes its owner.
+    if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error;
+  });
+}
+
+async function clearDeadConfigWriter(directory) {
+  const entries = await readdir(directory).catch(error => {
+    if (error.code !== 'ENOENT') throw error;
+    return null;
+  });
+  if (!entries) return;
+  const marker = entries.length === 1 ? entries[0] : '';
+  const pid = /^([1-9]\d*)-[a-f0-9]{12}$/.exec(marker)?.[1];
+  if (!pid) return;
+  try {
+    process.kill(Number(pid), 0);
+  } catch (error) {
+    // Lack of permission or a reused live PID cannot establish death.
+    if (error.code === 'ESRCH') await removeConfigLockOwner(directory, marker);
+  }
+}
+
+async function withConfigWriteLock(path, update) {
+  const directory = path + '.write-lock';
+  const marker = `${process.pid}-${randomBytes(6).toString('hex')}`;
+  const candidate = `${directory}.${marker}`;
+  await mkdir(candidate, { mode: 0o700 });
+  let held = false;
+  try {
+    await writeFile(join(candidate, marker), '', { mode: 0o600, flag: 'wx' });
+    const until = performance.now() + CONFIG_LOCK_TIMEOUT_MS;
+    for (;;) {
+      try {
+        // Rename an already nonempty directory. Unlike a separately created
+        // lock and owner record, observers can never see a half-acquired lock.
+        await rename(candidate, directory);
+        held = true;
+        break;
+      } catch (error) {
+        if (!['ENOTEMPTY', 'EEXIST', 'EPERM'].includes(error.code)) throw error;
+        await clearDeadConfigWriter(directory);
+        if (performance.now() >= until) {
+          throw Object.assign(new Error('Another MaxPool process is updating this config. Try again.'), { code: 'CONFIG_BUSY' });
+        }
+        await delay(25);
+      }
+    }
+    return await update();
+  } finally {
+    await removeConfigLockOwner(held ? directory : candidate, marker).catch(error => {
+      console.error('[Maxpool] Could not release the config write lock:', error.code || error.message);
+    });
+  }
+}
+
 /**
- * Serialize an in-process read-modify-write of the config so concurrent updates
- * cannot lose each other's writes — e.g. a background OAuth token refresh
- * (fire-and-forget) racing a TUI account add/delete. Each update re-reads the
- * latest config, applies updater(config), then saves atomically.
+ * Serialize the config read-modify-write across processes, including local
+ * Codex login and its running worker's OAuth token persistence. Re-read the
+ * latest config inside the lock, apply updater(config), then save atomically.
  *
  * Defense-in-depth single-writer guard: the config carries a monotonic
  * `_generation`. If `guardGeneration` is supplied and the on-disk generation is
@@ -397,28 +542,27 @@ export const flushConfigWrites = () => _configWriteChain;
  * current writer). The updater additionally receives the on-disk generation as
  * `config._generation` so a refresh updater can SKIP a token rotation it sees a
  * fresher writer already performed. The generation is bumped on every write.
- *
- * NOTE: this serializes writes within THIS process only. A separate
- * `maxpool import`/`login` process writing concurrently is not coordinated
- * (that would require a lockfile) — but those are short, rare, human-driven.
  */
 export function atomicConfigUpdate(updater, { guardGeneration = null } = {}) {
   const run = async () => {
-    const config = await loadConfig() || createDefaultConfig();
-    const onDisk = Number(config._generation) || 0;
-    if (guardGeneration != null && onDisk > guardGeneration) {
-      // Refuse: a newer writer already advanced the config. Surface the live
-      // config so the caller can reconcile, but write nothing.
-      const refused = new Error('config generation advanced; stale write refused');
-      refused.code = 'STALE_GENERATION';
-      refused.onDiskGeneration = onDisk;
-      refused.config = config;
-      throw refused;
-    }
-    const result = await updater(config);
-    config._generation = onDisk + 1;
-    await saveConfig(config);
-    return result === undefined ? config : result;
+    const path = await canonicalConfigPath();
+    return withConfigWriteLock(path, async () => {
+      const config = await loadConfig(path) || createDefaultConfig();
+      const onDisk = Number(config._generation) || 0;
+      if (guardGeneration != null && onDisk > guardGeneration) {
+        // Refuse: a newer writer already advanced the config. Surface the live
+        // config so the caller can reconcile, but write nothing.
+        const refused = new Error('config generation advanced; stale write refused');
+        refused.code = 'STALE_GENERATION';
+        refused.onDiskGeneration = onDisk;
+        refused.config = config;
+        throw refused;
+      }
+      const result = await updater(config);
+      config._generation = onDisk + 1;
+      await saveConfig(config, path);
+      return result === undefined ? config : result;
+    });
   };
   // Run after any in-flight update regardless of whether it resolved or
   // rejected, so one failure doesn't poison the chain; the caller still sees
