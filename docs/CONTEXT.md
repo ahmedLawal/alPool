@@ -81,6 +81,39 @@ MaxPool serves Claude Code and native Codex. The account analytics change adds c
 
 ## Decisions
 
+### 2026-11-27 · Merge Maxpool v1.24.126 (14 releases) into alPool
+
+**Context:** the six-hour sync job could not merge upstream 8a90799 automatically
+(13 conflicting files), so alPool stayed on v1.24.112. The merge was done by hand
+and then held: its first validation failed five tests.
+**Decision:** merge upstream/main (8a90799, v1.24.126) with the fork's identity and
+fork-only features on top (`alpool` package identity, `[alPool]` branding, the
+native app's control service, the activity feed, upstream sync, update controls).
+Findings from validation, all fixed in the merge:
+- **Settings saves rebuilt the whole account list from memory.** Any change made
+  from a client (routing, preferred account, updates, enable/disable, cap, rename,
+  delete) wrote back the accounts the pool had loaded at start, so a renewed login,
+  a cap set by hand, or an account enrolled moments earlier was silently reverted.
+  Upstream had already moved to targeted writes for the terminal; the fork's native
+  control service had not. Both clients now share one settings writer that changes
+  only the setting in question and only the named fields of one account. Pinned by
+  `test/control-settings-preserve-disk.test.js` (a real worker; it fails on the old
+  writer) and by upstream's `TUI account writes preserve a disk-only enrollment`.
+- **Two restart tests looked for the upstream name.** The fork's terminal says
+  "alPool" where upstream says "Maxpool": the banner wait and the quit prompt
+  accept either name (the v1.24.117 successor used by one test is real upstream
+  source and prints "Maxpool").
+- **Three restart-race cases cannot pass on this Mac**, on pure upstream too:
+  three runs out of three on 2026-11-27 failed identically on upstream 8a90799 and
+  on the merged tree. Skipped here by default with that reason, same as (c) in
+  `tui-terminal-pty`; `ALPOOL_RUN_PTY_RACES=1` runs them. Not a fork defect and
+  not fixed here.
+**Consequences:** `npm test` and `npm run lint` pass on the merged tree
+(2026-11-27: 2,754 tests, 2,705 passed, 0 failed, 49 skipped; no file needed the
+suite's one retry). The native app was not changed by this merge, but it is
+rebuilt against it. Next merge: diff `src/index.js` around
+`persistLiveConfig` first; upstream and the fork both edit the settings writer.
+
 ### 2026-11-26 · Status line knows the real model for turns served through a linked pool
 
 A pool that serves a turn on a GLM, Kimi or Codex row now names the provider and the model it sent upstream in two response headers, `x-maxpool-served-provider` and `x-maxpool-served-model`. The client-visible model echo is still normalized to the requested Claude name. A pool that only relays the turn over a pool link reads those headers, takes the reply id from the relayed bytes (`message_start` for a stream, the head of a JSON body otherwise), and records the route, so `GET /maxpool/last-route` answers for link-served replies too. Before this, every link-served GLM turn answered 404 and Claude Code's status line fell back to the requested Claude name ("Opus 5.5"). A relaying pool talking to an older serving pool gets no model header and records nothing, the old behaviour. When the serving pool's keep-alive already committed the headers (a slow provider first byte past the stream-forward grace, about 1 in 10 live GLM turns on 2026-11-26), it carries the same two values in one keep-alive-shaped `ping` event (`maxpool_served: {provider, model}`) written before the first real byte; clients ignore pings, and the relaying pool reads it. Covered by `test/last-route-via-pool-link.test.js` (real laptop pool → real linked pool → z.ai stub; a local-row control).

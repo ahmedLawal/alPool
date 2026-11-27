@@ -238,7 +238,7 @@ test('a native refresh can finish beyond a legacy supervisor release deadline wi
   child.stdout.on('data', d => out += d);
   child.stderr.on('data', d => out += d);
   try {
-    await waitFor(() => /Maxpool Proxy|Listening on/.test(out), 20000, 75, 'native pool ready', () => out);
+    await waitFor(() => /alPool Proxy|Listening on/.test(out), 20000, 75, 'native pool ready', () => out);   // fork banner is alPool
     const request = fetch('http://127.0.0.1:' + port + '/maxpool/codex/v1/models', {
       headers: { authorization: 'Bearer fixture-owner' },
     }).then(res => res.status).catch(() => 0);

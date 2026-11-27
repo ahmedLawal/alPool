@@ -51,7 +51,7 @@ net.setDefaultAutoSelectFamilyAttemptTimeout(
 );
 import { Prober } from './prober.js';
 import { CapacityLedger } from './capacity-ledger.js';
-import { loginOAuth, fetchProfile, refreshAccessToken, isTokenExpiringSoon, tokenFingerprint, isLoginCancelled, sameAccountIdentity, knownDifferentOrg, sameUser, organizationUnknownMatch, resolveOrganizations } from './oauth.js';
+import { loginOAuth, fetchProfile, refreshAccessToken, isTokenExpiringSoon, tokenFingerprint, isLoginCancelled, sameAccountIdentity, sameUser, organizationUnknownMatch, resolveOrganizations } from './oauth.js';
 import { TUI, writeTerminalSync, reclaimRawModeLogged, whenTerminalCaughtUp } from './tui.js';
 import { createTerminalModeSwitcher } from './terminal-mode.js';
 import { RestartController } from './restart-controller.js';
@@ -1526,55 +1526,49 @@ async function serverWorkerCommand() {
     server.closeIdleConnections?.();
   };
 
-  // Fork-only (the native app saves settings through the control service). Upstream retired its
-  // nameMatches helper; this is the same rule it had: same identity, else same name unless the two
-  // are known to be different organizations.
-  const sameAccountOrName = (a, diskAcct) =>
-    sameAccountIdentity(a, diskAcct) || (a.name === diskAcct.name && !knownDifferentOrg(a, diskAcct));
-  const persistLiveConfig = () => atomicConfigUpdate(async diskConfig => {
+  // One settings writer for every client: the terminal (saveConfig) and the native app's
+  // control service (persistConfig). It writes only the settings a client can change live,
+  // and an account edit changes only that account's named fields (applyTuiAccountChange).
+  // It never rebuilds the account lists from memory: that reverted anything written to disk
+  // since this pool last read it, such as a newly enrolled account or a fresher token.
+  const persistLiveConfig = accountChange => atomicConfigUpdate(diskConfig => {
     diskConfig.routing = {
       mode: config.routing?.mode || 'automatic',
       preferredAccount: config.routing?.preferredAccount || null,
     };
+    // Persist live-toggled scheduler policy. Without this, a toggle takes effect in memory
+    // but silently reverts on the next config write / restart. Merge onto the existing disk
+    // scheduler block so other scheduler keys survive.
     if (config.scheduler?.crossProviderFallbackPolicy || config.scheduler?.providers
-      || config.scheduler?.routingMode || config.scheduler?.weeklyAwareScoring !== undefined) {
+      || config.scheduler?.routingMode
+      || config.scheduler?.weeklyAwareScoring !== undefined
+      || config.scheduler?.stickyBusyBudgetMs !== undefined) {
       diskConfig.scheduler = {
         ...diskConfig.scheduler,
         ...(config.scheduler.crossProviderFallbackPolicy
           ? { crossProviderFallbackPolicy: config.scheduler.crossProviderFallbackPolicy } : {}),
+        // Per-provider Claude→provider settings (TUI routing g / k).
         ...(config.scheduler.providers ? { providers: config.scheduler.providers } : {}),
+        // Routing mode (TUI f / m, the app's routing picker).
         ...(config.scheduler.routingMode ? { routingMode: config.scheduler.routingMode } : {}),
+        // Weekly-aware scoring (TUI routing w). Red-team 2026-09-16: omitting it
+        // made the OFF direction memory-only — it silently reverted to the ON
+        // default on the next restart.
         ...(config.scheduler.weeklyAwareScoring !== undefined
           ? { weeklyAwareScoring: config.scheduler.weeklyAwareScoring } : {}),
+        // Wait for busy account (TUI routing b) — same reason as above.
+        ...(config.scheduler.stickyBusyBudgetMs !== undefined
+          ? { stickyBusyBudgetMs: config.scheduler.stickyBusyBudgetMs } : {}),
       };
+      // Choosing a routing mode retires the legacy policy in memory; retire it on disk too.
       if (!config.scheduler.crossProviderFallbackPolicy) delete diskConfig.scheduler.crossProviderFallbackPolicy;
     }
+    // Persist live-toggled automatic-update flags. Only write keys defined in memory so a
+    // disk value is never clobbered with undefined.
     for (const key of ['updateCheck', 'autoUpdate', 'autoApply']) {
       if (config[key] !== undefined) diskConfig[key] = config[key];
     }
-    diskConfig.accounts = config.accounts.map(a => {
-      const am = accountManager.accounts.find(candidate =>
-        sameAccountIdentity(candidate, a) || sameAccountOrName(candidate, a)
-      );
-      const live = am ? {
-        ...a,
-        accessToken: am.credential,
-        refreshToken: am.refreshToken,
-        expiresAt: am.expiresAt,
-      } : a;
-      const diskAcct = diskConfig.accounts.find(
-        d => sameAccountIdentity(d, a) || sameAccountOrName(d, a)
-      );
-      return diskAcct ? { ...diskAcct, ...live } : live;
-    });
-    if (Array.isArray(config.providers)) {
-      diskConfig.providers = config.providers.map(provider => {
-        const diskProvider = Array.isArray(diskConfig.providers)
-          ? diskConfig.providers.find(candidate => candidate.name === provider.name)
-          : null;
-        return diskProvider ? { ...diskProvider, ...provider } : provider;
-      });
-    }
+    if (accountChange) return applyTuiAccountChange(diskConfig, accountChange);
   });
 
   const syncAccountsNow = async () => {
@@ -1631,44 +1625,7 @@ async function serverWorkerCommand() {
         const entry = config.accounts[findAccountConfigIndex(config.accounts, account)];
         if (entry) entry.autoRedeemReset = autoRedeemReset;
       },
-      saveConfig: (_config, accountChange) => atomicConfigUpdate(diskConfig => {
-        diskConfig.routing = {
-          mode: config.routing?.mode || 'automatic',
-          preferredAccount: config.routing?.preferredAccount || null,
-        };
-        // Persist live-toggled scheduler policy (e.g. the cross-provider fallback
-        // policy cycled with the TUI 'f' key). Without this, the toggle takes effect
-        // in memory but silently reverts on the next config write / restart. Merge
-        // onto the existing disk scheduler block so other scheduler keys survive.
-        if (config.scheduler?.crossProviderFallbackPolicy || config.scheduler?.providers
-          || config.scheduler?.weeklyAwareScoring !== undefined
-          || config.scheduler?.stickyBusyBudgetMs !== undefined) {
-          diskConfig.scheduler = {
-            ...diskConfig.scheduler,
-            ...(config.scheduler.crossProviderFallbackPolicy
-              ? { crossProviderFallbackPolicy: config.scheduler.crossProviderFallbackPolicy } : {}),
-            // Per-provider Claude→provider settings (TUI routing g / k). Must be listed
-            // here explicitly or the toggle takes effect in memory and silently reverts.
-            ...(config.scheduler.providers ? { providers: config.scheduler.providers } : {}),
-            // Weekly-aware scoring (TUI routing w). Red-team 2026-09-16: omitting it
-            // made the OFF direction memory-only — it silently reverted to the ON
-            // default on the next restart.
-            ...(config.scheduler.weeklyAwareScoring !== undefined
-              ? { weeklyAwareScoring: config.scheduler.weeklyAwareScoring } : {}),
-            // Wait for busy account (TUI routing b) — same reason as above.
-            ...(config.scheduler.stickyBusyBudgetMs !== undefined
-              ? { stickyBusyBudgetMs: config.scheduler.stickyBusyBudgetMs } : {}),
-          };
-        }
-        // Persist live-toggled automatic-update flags (the TUI 'u' Updates menu). Same
-        // reason as the policy above: without this the toggle takes effect in memory but
-        // silently reverts on the next config write / restart. Only write keys defined
-        // in-memory so a disk value is never clobbered with undefined.
-        for (const key of ['updateCheck', 'autoUpdate', 'autoApply']) {
-          if (config[key] !== undefined) diskConfig[key] = config[key];
-        }
-        if (accountChange) return applyTuiAccountChange(diskConfig, accountChange);
-      }),
+      saveConfig: (_config, accountChange) => persistLiveConfig(accountChange),
       syncAccounts: async () => {
         const diskConfig = await loadConfig();
         if (!diskConfig) return 0;
