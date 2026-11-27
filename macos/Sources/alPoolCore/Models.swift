@@ -26,6 +26,8 @@ public struct ControlSnapshot: Decodable, Sendable {
     public let upstreamThrottle: ThrottleInfo?
     public let sessions: SessionInfo?
     public let control: ControlInfo
+    public let efficiency: EfficiencyWindows?
+    public let clientOutcomes: ClientOutcomeWindows?
 }
 
 public struct ActivityInfo: Decodable, Sendable {
@@ -107,6 +109,46 @@ public struct ThrottleInfo: Decodable, Sendable {
     public let until: String?
     public let reason: String?
     public let queued: Int
+    public let oldestQueuedMs: Double?
+}
+
+// Every field below is optional, inner ones included: a present-but-changed object
+// must not fail the whole snapshot decode (the app then shows "Backend unavailable").
+
+/// Cache use and locally observed time to first byte (`efficiency` in the control JSON).
+public struct EfficiencyWindows: Decodable, Sendable {
+    public let last15m: EfficiencyWindow?
+    public let last1h: EfficiencyWindow?
+}
+
+public struct EfficiencyWindow: Decodable, Sendable {
+    public let claude: ProviderEfficiency?
+    public let glm: ProviderEfficiency?
+    /// Milliseconds from request start to first byte, across this pool's timed requests.
+    public let e2eP50: Double?
+    public let e2eP95: Double?
+}
+
+public struct ProviderEfficiency: Decodable, Sendable {
+    /// Share of prompt tokens served from cache.
+    public let hit: Double?
+    /// Share of the cost spent writing the cache (Claude only).
+    public let writeShare: Double?
+    public let lowVolume: Bool?
+}
+
+/// How this pool's requests ended (`clientOutcomes` in the control JSON).
+public struct ClientOutcomeWindows: Decodable, Sendable {
+    public let last15m: ClientOutcomeCounts?
+    public let last1h: ClientOutcomeCounts?
+}
+
+public struct ClientOutcomeCounts: Decodable, Sendable {
+    public let total: Int?
+    /// 5xx and 429: the pool or the provider failed the request.
+    public let poolErrors: Int?
+    /// Other 4xx: the provider rejected the request itself.
+    public let requestErrors: Int?
 }
 
 public struct SessionInfo: Decodable, Sendable {
@@ -165,13 +207,23 @@ public struct AccountStatus: Decodable, Identifiable, Sendable {
     public let usage: UsageInfo
     public let rateLimitedUntil: String?
 
+    /// What the account logs in to. An unknown provider is named by its own identifier
+    /// rather than "Anthropic": a Codex row used to read as an Anthropic login.
     public var providerLabel: String {
         switch provider {
         case "zai": "z.ai"
         case "kimi": "Moonshot"
-        default: type == "provider" ? "Provider" : "Anthropic"
+        case "codex": "Codex"
+        case "anthropic": "Anthropic"
+        case .some(let name) where !name.isEmpty:
+            name.prefix(1).uppercased() + name.dropFirst()
+        default:
+            type == "provider" ? "Provider" : "Anthropic"
         }
     }
+
+    /// True for a Codex login (a ChatGPT subscription), the backend's own marker for it.
+    public var isCodex: Bool { provider == "codex" }
 
     public var displayStatus: String {
         if poolBenchedBy != nil { return "Served in cloud" }

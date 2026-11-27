@@ -221,6 +221,9 @@ private struct OverviewView: View {
     let snapshot: ControlSnapshot
     @AppStorage("overviewAccountDensity") private var densityValue = OverviewAccountDensity.detailed.rawValue
     @AppStorage("overviewHideMaxed") private var hideMaxed = false
+    @AppStorage("overviewShowComingBack") private var showComingBack = false
+    /// Who "you" are on the People list; empty = take the match for this Mac's user.
+    @AppStorage("overviewCallerName") private var callerName = ""
 
     private var enabledAccounts: [AccountStatus] {
         snapshot.accounts.filter(\.enabled).filter { $0.poolBenchedBy == nil }
@@ -241,13 +244,61 @@ private struct OverviewView: View {
         OverviewAccountDensity(rawValue: densityValue) ?? .detailed
     }
 
+    private var people: [String: PersonWindows] { snapshot.peopleWindows }
+
+    /// Your name on the People list: the one you picked, else this Mac's user's.
+    private var me: String {
+        if people[callerName] != nil { return callerName }
+        return CallerIdentity.match(Array(people.keys), userName: NSUserName(), fullName: NSFullUserName()) ?? ""
+    }
+
+    /// Your tokens-per-request rank over the last 24 hours; nil with no requests in that window.
+    private var rank: EfficiencyRank? {
+        EfficiencyRank(name: me, counts: people.compactMapValues(\.h24))
+    }
+
     var body: some View {
+        let now = Date()
+        let overview = snapshot.accountsOverview(now: now)
+        let inFlight = snapshot.inFlightCount
+        let outlooks = enabledAccounts.compactMap { $0.usageWindows.comebackOutlook() }
+        let comeback = ComebackSummary(outlooks, now: now)
+        let nextBack = outlooks.compactMap(\.returnsAt).min()
+        let cache = CacheOverview(snapshot.efficiency?.last1h)
+        let outcomes = snapshot.clientOutcomes?.last1h
+
         ScrollView {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 16)], spacing: 16) {
-                MetricCard(title: "Accounts", value: "\(snapshot.accounts.filter(\.enabled).filter { $0.poolBenchedBy == nil }.count) enabled", symbol: "person.2")
-                MetricCard(title: "In flight", value: "\(snapshot.scheduler.globalInFlight)", symbol: "waveform.path.ecg")
-                MetricCard(title: "Routing", value: routingLabel(snapshot.routing), symbol: "arrow.triangle.branch")
-                MetricCard(title: "Queued", value: "\(snapshot.upstreamThrottle?.queued ?? 0)", symbol: "clock.arrow.circlepath")
+                MetricCard(title: "Active accounts", value: "\(overview.active) of \(overview.total)", symbol: "person.2",
+                           detail: availabilityDetail(overview))
+                MetricCard(title: "Left this week", value: overview.weekLeft.measured > 0 ? "≈ \(approxTokens(overview.weekLeft.tokens)) tokens" : "—",
+                           symbol: "fuelpump", detail: weekLeftDetail(overview.weekLeft, active: overview.active))
+                MetricCard(title: "Back within 24 hours", value: plural(comeback.within24h.count, "account"), symbol: "arrow.counterclockwise",
+                           detail: backDetail(comeback, nextBack))
+
+                MetricCard(title: "In flight", value: plural(inFlight.yours, "request"), symbol: "waveform.path.ecg",
+                           detail: inFlight.team.map { "Yours now · \($0) across the team" } ?? "Yours now · team figure unavailable")
+                MetricCard(title: "Queued", value: snapshot.upstreamThrottle.map { "\($0.queued)" } ?? "—", symbol: "clock.arrow.circlepath",
+                           detail: queuedDetail(snapshot.upstreamThrottle))
+                MetricCard(title: "Failed requests", value: failedLabel(outcomes), symbol: "exclamationmark.triangle",
+                           detail: failedDetail(outcomes))
+
+                let times = snapshot.efficiency?.last15m
+                MetricCard(title: "Typical wait for first byte", value: ActivityTimeFormatter.durationLabel(times?.e2eP50),
+                           symbol: "stopwatch", detail: times?.e2eP50 == nil ? "No timing reported · last 15 min" : "Median on this Mac · last 15 min")
+                MetricCard(title: "Slow wait for first byte", value: ActivityTimeFormatter.durationLabel(times?.e2eP95),
+                           symbol: "hourglass", detail: times?.e2eP95 == nil ? "No timing reported · last 15 min" : "95th percentile on this Mac · last 15 min")
+                MetricCard(title: "Requests per minute", value: snapshot.requestsPerMinute15m.map { String(format: "%.2f", $0) } ?? "—",
+                           symbol: "speedometer", detail: snapshot.clientOutcomes?.last15m?.total.map { "\($0) finished on this Mac · last 15 min" } ?? "Count unavailable · last 15 min")
+
+                MetricCard(title: me.isEmpty ? "Efficiency rank" : "Efficiency rank · \(me)",
+                           value: rank.map { "#\($0.rank) of \($0.outOf)" } ?? "—", symbol: "chart.bar.xaxis",
+                           detail: rankDetail(rank),
+                           accessory: { callerMenu })
+                MetricCard(title: "Cache hit · Claude / GLM", value: cacheValue(cache), symbol: "arrow.triangle.merge",
+                           detail: cacheDetail(cache))
+                MetricCard(title: "Routing", value: routingLabel(snapshot.routing), symbol: "arrow.triangle.branch",
+                           detail: "")
             }
             .padding()
 
@@ -256,6 +307,9 @@ private struct OverviewView: View {
                     Text("Accounts").font(.title2.bold())
                     Spacer()
                     Toggle("Hide maxed", isOn: $hideMaxed)
+                        .controlSize(.small)
+                        .fixedSize()
+                    Toggle("Coming back", isOn: $showComingBack)
                         .controlSize(.small)
                         .fixedSize()
                     Picker("Account detail", selection: $densityValue) {
@@ -277,11 +331,315 @@ private struct OverviewView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+                if showComingBack {
+                    ComingBackPanel(accounts: enabledAccounts)
+                }
             }
             .padding([.horizontal, .bottom])
         }
         .navigationTitle("Overview")
     }
+
+    // The second line under each card's number.
+
+    private func availabilityDetail(_ overview: AccountsOverview) -> String {
+        var parts: [String] = []
+        if overview.maxed > 0 { parts.append("\(overview.maxed) maxed") }
+        if overview.coolingDown > 0 { parts.append("\(overview.coolingDown) cooling down") }
+        if overview.needsLogin > 0 { parts.append(overview.needsLogin == 1 ? "1 needs a login" : "\(overview.needsLogin) need a login") }
+        if overview.errored > 0 { parts.append("\(overview.errored) in error") }
+        if overview.runningLow > 0 {
+            parts.append(overview.runningLow == 1 ? "1 active one nearly out for the week" : "\(overview.runningLow) active ones nearly out for the week")
+        }
+        return parts.isEmpty ? "Every account can take traffic" : parts.joined(separator: " · ")
+    }
+
+    private func weekLeftDetail(_ tally: WeekLeftTally, active: Int) -> String {
+        var text = "Across \(plural(active, "active account"))"
+        if tally.noWeeklyLimit > 0 { text += " · \(tally.noWeeklyLimit == 1 ? "1 has" : "\(tally.noWeeklyLimit) have") no weekly limit" }
+        if tally.unmeasured > 0 { text += " · \(tally.unmeasured) not measured yet" }
+        return text
+    }
+
+    private func backDetail(_ summary: ComebackSummary, _ nextBack: Date?) -> String {
+        let next = nextBack.map { comebackBackIn($0) == "Due now" ? "one due now" : "next in \(comebackBackIn($0))" }
+        guard summary.within24h.count > 0 else {
+            return next.map { "None in the next day · \($0)" } ?? "No accounts waiting on a reset"
+        }
+        var text = "≈ \(approxTokens(summary.within24h.tokens)) tokens"
+        if summary.within24h.unmeasured > 0 { text += ", \(summary.within24h.unmeasured) not measured yet" }
+        if let next { text += " · \(next)" }
+        return text
+    }
+
+    private func queuedDetail(_ throttle: ThrottleInfo?) -> String {
+        guard let throttle else { return "Backend didn't report its queue" }
+        guard throttle.queued > 0 else { return "None of yours waiting for an account" }
+        let seconds = Int((throttle.oldestQueuedMs ?? 0) / 1_000)
+        return seconds < 60 ? "Yours · oldest has waited \(max(1, seconds))s" : "Yours · oldest has waited \(seconds / 60)m"
+    }
+
+    private func failedLabel(_ outcomes: ClientOutcomeCounts?) -> String {
+        guard let outcomes else { return "—" }
+        let failed = (outcomes.poolErrors ?? 0) + (outcomes.requestErrors ?? 0)
+        return outcomes.total.map { "\(failed) of \($0)" } ?? "\(failed)"
+    }
+
+    private func failedDetail(_ outcomes: ClientOutcomeCounts?) -> String {
+        guard let outcomes else { return "Backend didn't report outcomes" }
+        return "Yours, last hour · \(outcomes.poolErrors ?? 0) pool errors, \(outcomes.requestErrors ?? 0) rejected"
+    }
+
+    private func rankDetail(_ rank: EfficiencyRank?) -> String {
+        guard !me.isEmpty else { return "Pick who you are to see your rank" }
+        guard let rank else { return "No requests from you in the last 24 hours" }
+        return "\(perRequestTokens(rank.tokensPerRequest)) tokens per request, 24h · lower ranks higher"
+    }
+
+    private func cacheValue(_ cache: CacheOverview) -> String {
+        guard !cache.littleTraffic else { return "—" }
+        let percent = { (value: Double?) in value.map { "\(Int(($0 * 100).rounded()))%" } ?? "—" }
+        return "\(percent(cache.claudeHit)) / \(percent(cache.glmHit))"
+    }
+
+    private func cacheDetail(_ cache: CacheOverview) -> String {
+        guard !cache.littleTraffic else { return "Too few requests in the last hour to say" }
+        if let share = cache.claudeWriteShare {
+            return "Yours, last hour · \(Int((share * 100).rounded()))% of Claude cost is cache writes"
+        }
+        return "Yours, last hour"
+    }
+
+    /// Switches the rank card to another person on the list.
+    private var callerMenu: some View {
+        Menu {
+            ForEach(people.keys.sorted(), id: \.self) { name in
+                Button {
+                    callerName = name
+                } label: {
+                    if name == me { Label(name, systemImage: "checkmark") } else { Text(name) }
+                }
+            }
+        } label: {
+            Image(systemName: "person.crop.circle").font(.title3)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help("Pick who you are on the People list")
+    }
+}
+
+private func plural(_ count: Int, _ noun: String) -> String {
+    count == 1 ? "1 \(noun)" : "\(count) \(noun)s"
+}
+
+/// The People page's style: 190.7K.
+private func perRequestTokens(_ value: Double) -> String {
+    if value >= 1_000_000 { return String(format: "%.1fM", value / 1_000_000) }
+    if value >= 1_000 { return String(format: "%.1fK", value / 1_000) }
+    return String(format: "%.0f", value)
+}
+
+/// Same truncating style as the reset times on the account cards.
+private func comebackBackIn(_ date: Date?) -> String {
+    guard let date else { return "Unknown" }
+    if date <= Date() { return "Due now" }
+    let remaining = date.timeIntervalSinceNow
+    if remaining < 60 { return "Under 1m" }
+    if remaining < 3_600 { return "\(Int(remaining / 60))m" }
+    if remaining < 86_400 { return "\(Int(remaining / 3_600))h" }
+    return "\(Int(remaining / 86_400))d"
+}
+
+private struct ComingBackPanel: View {
+    let accounts: [AccountStatus]
+
+    private struct Comeback: Identifiable {
+        let account: AccountStatus
+        let outlook: ComebackOutlook
+        var id: String { account.id }
+    }
+
+    private static let dayFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "EEE d MMM"
+        return formatter
+    }()
+
+    /// Maxed accounts, soonest return first (unknown return times last).
+    private var comebacks: [Comeback] {
+        accounts.compactMap { account in
+            account.usageWindows.comebackOutlook().map { Comeback(account: account, outlook: $0) }
+        }
+        .sorted { ($0.outlook.returnsAt ?? .distantFuture) < ($1.outlook.returnsAt ?? .distantFuture) }
+    }
+
+    /// Live accounts that look available but have about one 5-hour block or less left this week.
+    private var runningLow: [AccountStatus] {
+        accounts.filter { $0.usageWindows.isRunningLow }
+            .sorted { ($0.quota?.weeklyUsage ?? 0) > ($1.quota?.weeklyUsage ?? 0) }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            let rows = comebacks
+            let low = runningLow
+            Text("Coming back").font(.headline)
+            if rows.isEmpty {
+                Label("No accounts waiting on a reset", systemImage: "checkmark.circle")
+                    .foregroundStyle(.secondary)
+            } else {
+                Text(summary(rows.map(\.outlook)))
+                Grid(alignment: .leading, horizontalSpacing: 20, verticalSpacing: 8) {
+                    GridRow {
+                        header("Back in")
+                        header("Account")
+                        header("State")
+                        header("What you actually get")
+                    }
+                    Divider().gridCellColumns(4)
+                    // Each account must sit in its own GridRow: loose cells inside
+                    // ForEach each become a one-cell row and the columns collapse.
+                    ForEach(rows) { row in
+                        GridRow {
+                            Text(backIn(row.outlook.returnsAt)).monospacedDigit()
+                            Text(row.account.name)
+                            ComebackStateBadge(state: row.outlook.state)
+                            Text(whatYouGet(row.outlook))
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+            }
+            if !low.isEmpty {
+                Divider()
+                HStack(spacing: 6) {
+                    Image(systemName: "circle.fill").font(.system(size: 8)).foregroundStyle(.red)
+                    Text("Running low: on your list now, but about one 5-hour block or less left this week")
+                        .font(.callout.weight(.medium))
+                }
+                ForEach(low) { account in
+                    Text("• \(account.name): \(runLowDetail(account))")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .padding(12)
+        .background(.quinary, in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func header(_ title: String) -> some View {
+        Text(title).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+    }
+
+    private func summary(_ outlooks: [ComebackOutlook]) -> String {
+        let summary = ComebackSummary(outlooks, now: Date())
+        var parts = [
+            part("Next 6 hours", summary.within6h),
+            part("Next 24 hours", summary.within24h),
+            part("Rest of the week", summary.later),
+        ]
+        if summary.unknownReturn > 0 {
+            parts.append("\(summary.unknownReturn) with unknown reset time")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func part(_ title: String, _ bucket: ComebackSummary.Bucket) -> String {
+        var text = "\(title): \(bucket.count) back"
+        if bucket.tokens > 0 { text += ", ≈ \(approxTokens(bucket.tokens)) tokens" }
+        if bucket.unmeasured > 0 { text += " (\(bucket.unmeasured) size not measured yet)" }
+        return text
+    }
+
+    /// Same truncating style as the reset times on the account cards.
+    private func backIn(_ date: Date?) -> String {
+        comebackBackIn(date)
+    }
+
+    private func whatYouGet(_ outlook: ComebackOutlook) -> String {
+        let tokens = outlook.usableTokens.map { "≈ \(approxTokens($0)) tokens" } ?? "size not measured yet"
+        switch outlook.state {
+        case .fullWeek:
+            return "\(tokens) for the whole week"
+        case .plentyLeft:
+            if outlook.noWeeklyLimit { return "\(tokens) every 5 hours, no weekly limit" }
+            return "\(tokens) each 5 hours, \(share(outlook.weekLeft)) still left"
+        case .partial:
+            return "\(tokens) this visit · \(blocks(outlook.blocksLeft, outlook.weekLeft)) left · out again from \(day(outlook.emptyUntil))"
+        case .lastBlock:
+            return "\(tokens) this visit, then out until \(day(outlook.emptyUntil))"
+        case .weekUnknown:
+            return "\(tokens) this visit · week usage unknown"
+        }
+    }
+
+    private func runLowDetail(_ account: AccountStatus) -> String {
+        let windows = account.usageWindows
+        let standing = windows.weekStanding()
+        var text = "\(blocks(standing.blocksLeft, standing.weekLeft)) left this week"
+        if let tokens = standing.tokensLeft { text += " (≈ \(approxTokens(tokens)) tokens)" }
+        text += ", then out until \(day(windows.weeklyReset))"
+        return text
+    }
+
+    /// Whole blocks when the block size is measured ("about 2 5-hour blocks"),
+    /// else the share of the week ("16% of the week").
+    private func blocks(_ blocks: Double?, _ weekLeft: Double?) -> String {
+        guard let blocks else { return share(weekLeft) }
+        if blocks >= 1.5 { return "about \(Int(blocks.rounded())) 5-hour blocks" }
+        if blocks >= 0.5 { return "\(share(weekLeft)), about one 5-hour block" }
+        return share(weekLeft)
+    }
+
+    private func share(_ value: Double?) -> String {
+        guard let value else { return "—" }
+        return "\(Int((value * 100).rounded()))% of the week"
+    }
+
+    private func day(_ date: Date?) -> String {
+        guard let date else { return "its weekly reset" }
+        return Self.dayFormatter.string(from: date)
+    }
+}
+
+private struct ComebackStateBadge: View {
+    let state: ComebackState
+
+    var body: some View {
+        Label(label, systemImage: "circle.fill")
+            .font(.callout.weight(.medium))
+            .imageScale(.small)
+            .foregroundStyle(color)
+    }
+
+    private var label: String {
+        switch state {
+        case .fullWeek: "Full week"
+        case .plentyLeft: "Plenty left"
+        case .partial: "Partial"
+        case .lastBlock: "Last block"
+        case .weekUnknown: "Week unknown"
+        }
+    }
+
+    private var color: Color {
+        switch state {
+        case .fullWeek, .plentyLeft: .green
+        case .partial: .orange
+        case .lastBlock: .red
+        case .weekUnknown: .secondary
+        }
+    }
+}
+
+private func approxTokens(_ value: Double) -> String {
+    if value >= 1_000_000_000 { return String(format: "%.1fB", value / 1_000_000_000) }
+    if value >= 1_000 { return String(format: "%.1fM", value / 1_000_000) }
+    return String(format: "%.0fK", value / 1_000)
 }
 
 private struct ActivityView: View {
@@ -351,7 +709,7 @@ private struct ActiveRequestRow: View {
                     .textSelection(.enabled)
                 HStack(spacing: 6) {
                     if let account = request.account { Text(account) }
-                    Text(durationLabel(request.elapsedMs))
+                    Text(ActivityTimeFormatter.durationLabel(request.elapsedMs))
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -380,11 +738,6 @@ private struct ActivityEventRow: View {
         }
         .padding(.vertical, 3)
     }
-}
-
-private func durationLabel(_ milliseconds: Double) -> String {
-    if milliseconds < 1_000 { return "\(Int(milliseconds)) ms" }
-    return String(format: "%.1f s", milliseconds / 1_000)
 }
 
 private enum CapacityWindow: String {
@@ -824,21 +1177,37 @@ private struct UpdatesView: View {
     }
 }
 
-private struct MetricCard: View {
+private struct MetricCard<Accessory: View>: View {
     let title: String
     let value: String
     let symbol: String
+    /// One line under the number saying what it counts. Every card keeps the
+    /// room for it, so the cards in a row come out the same height.
+    var detail = ""
+    @ViewBuilder var accessory: () -> Accessory
+
     var body: some View {
-        HStack(spacing: 14) {
+        HStack(alignment: .top, spacing: 14) {
             Image(systemName: symbol).font(.title2).frame(width: 30)
-            VStack(alignment: .leading) {
+            VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.caption).foregroundStyle(.secondary)
-                Text(value).font(.title3.bold()).lineLimit(1)
+                Text(value).font(.title3.bold()).lineLimit(1).minimumScaleFactor(0.7)
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2, reservesSpace: true)
             }
-            Spacer()
+            Spacer(minLength: 0)
+            accessory()
         }
         .padding()
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+    }
+}
+
+private extension MetricCard where Accessory == EmptyView {
+    init(title: String, value: String, symbol: String, detail: String = "") {
+        self.init(title: title, value: value, symbol: symbol, detail: detail) { EmptyView() }
     }
 }
 
