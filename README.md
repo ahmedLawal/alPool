@@ -216,10 +216,52 @@ When running from a TTY, shows an interactive TUI with:
 
 Falls back to plain log output when not a TTY (e.g. running as a service).
 
+#### Activity analytics
+
+The account table’s **Cache 3h** column shows the percentage of measured input tokens served from cache over the past three hours. Press **v** to open Activity analytics. Select an account and press **Enter** to inspect fresh input, cache reads, cache writes and output over the last hour, 24 hours, seven days and all tracked time. Press **p** to group by provider, including Codex.
+
+The percentage uses total cache-read tokens divided by all measured input tokens. A dash means a percentage is unavailable. A measured zero means none of that input came from cache. An asterisk marks incomplete or uncertain history. Version 1.24.116 could import a historical hour again after an account identity changed. Until these old hours leave a rolling window, its totals are estimates and can be too high. All-time totals retain that warning. The old records lack the account aliases and request IDs needed to reconstruct them. When upgrading from older versions, historical hours with an unmatched or ambiguous account name are omitted. New accounts begin with their own measured usage. The detail view shows when tracking began.
+
+#### Private subscription details
+
+Activity analytics can display the price per billing period, currency, cadence and next renewal for each account. A local z.ai account can supply this information through its existing subscription probe. For another provider, or for an account on a linked pool, the viewer can read an optional **private file on their own machine**. Unknown fields stay blank. A provider’s quota reset date does not establish a subscription renewal date.
+
+Add a `subscriptionRegistries` list under `ui` in your MaxPool config. Use an absolute file path. The optional `pool` is the exact name of a configured link. An entry without `pool` applies to local accounts. For each account, the first matching file supplies its terms.
+
+```json
+{
+  "ui": {
+    "subscriptionRegistries": [
+      { "file": "/absolute/private/local-subscriptions.json" },
+      { "pool": "team", "file": "/absolute/private/team-subscriptions.json" }
+    ]
+  }
+}
+```
+
+A registry contains rows scoped by provider and the account name on its credential-owning worker. A row may have several active subscriptions. This example uses fictional terms.
+
+```json
+[
+  {
+    "vendor": "codex",
+    "account": "example",
+    "subscriptions": [
+      { "price": 12, "currency": "EUR", "cycle": "quarterly", "next_renew": "2027-04-01" }
+    ]
+  }
+]
+```
+
+Use `monthly`, `quarterly` or `annual`. Specify the price for the whole billing period. Include the currency only when known. For a non-renewing subscription, `"auto_renew": false` suppresses the renewal date. Existing subscription tracker JSON exports with `vendor`, `maxpool_account` and `subscriptions` are also accepted. Export only the records the viewer is entitled to see and ensure the account alias matches the worker that serves it. A personal and a linked account with the same name have separate scopes.
+
+Keep the file outside your repository, owned by your operating-system user and mode `0600` or `0400`. When refreshing a private export, create a temporary file with `umask 077` in the same directory, complete the export, and rename it over the previous file only on success. MaxPool refreshes these files locally within 30 seconds. The file path and its contents stay off the pool link.
+
 #### TUI Keyboard Shortcuts
 
 | Key | Action |
 |-----|--------|
+| `v` | Open Activity analytics |
 | `a` | Open account management |
 | `m` | Choose automatic routing or a preferred account |
 | `s` | Sync accounts and credentials from config now |
@@ -281,7 +323,87 @@ When GLM/Kimi return 429 without standard retry headers, alPool also parses prov
 
 Every account/provider row also includes load telemetry: `Load current/weight`, `15m <requests> <avg latency>`, and `1h <requests>`. This is based on completed requests retained in memory for the last hour, plus current in-flight requests.
 
-### Restart behavior
+### ChatGPT subscriptions in Claude Code
+
+Connect each account with a distinct name. MaxPool opens the Codex sign-in
+for the selected ChatGPT workspace and maintains its own grant. Use
+**Accounts → Add account → ChatGPT subscription** in the terminal UI to
+connect it. In Accounts, **c** reconnects an existing Codex row in its owning
+pool.
+
+```sh
+maxpool login --codex --cloud --name "ChatGPT work"
+maxpool login --codex --local --name "ChatGPT laptop"
+```
+
+Use `--pool <name>` for a specific linked team pool or `--model <slug>` to
+select the account's default model. Upgrade both MaxPool endpoints before
+adding accounts to a linked cloud pool. For Codex sign-in, connect to the
+team pool over HTTPS or use a tunnel with a loopback address. The chosen
+pool owns token renewal.
+MaxPool lists the account as Codex. Clients continue to send Claude Code's
+Messages API, and MaxPool translates requests and tool results to OpenAI
+Responses when it picks a ChatGPT account. The `all` profile considers
+ChatGPT along with the configured Claude, GLM, and Kimi accounts.
+`cc --model <OpenAI model slug>` selects OpenAI explicitly. An Anthropic model
+name on a request using automatic routing selects the newest compatible
+model for that class from the serving account's live Codex catalog. Fable and
+Opus use Astra, Sonnet uses Sol, and Haiku uses Luna. These names specify
+families, so compatible updates can roll in as the catalog refreshes. The
+catalog refresh follows the current stable Codex client version without
+requiring a Codex installation. A newly named family stays available by exact
+model ID. Automatic class routing skips it until it has a class mapping. If
+no eligible class match exists, the configured routing policy selects another
+eligible account or reports that none is available. Claude Code's status line
+shows the serving model and effort. An omitted effort uses the model default.
+
+**Session routing.** A session that starts on Codex follows the same
+fallback rules as Claude, GLM and Kimi sessions: when no Codex account can
+serve it, another eligible provider can. In the Routing menu, press **o**
+to keep ChatGPT sessions on ChatGPT instead. Set `scheduler.sessionRouting` to
+`same-provider` or `cross-provider` for a pool-wide default, or override that
+default in `scheduler.providers.<name>.sessionRouting`. Provider names are
+`claude`, `zai`, `kimi`, and `codex`. Cross-provider routing still checks
+transcript and request compatibility.
+
+Local shell, editing, and MCP tools are executed by Claude Code. Provider
+reasoning blocks are omitted when translating the transcript for OpenAI.
+Claude Code WebSearch uses OpenAI search and returns source links.
+ChatGPT subscription requests with `max_uses` or `blocked_domains` use
+Codex's standalone search. MaxPool forwards the domain filter and caps
+standalone searches at 32 per request. An explicit `max_uses` also limits
+searches across the turn, including client tool continuations. Extra search
+calls receive `max_uses_exceeded`. If standalone search is unavailable,
+the client receives an error. Use `allowed_domains` to restrict the search
+to approved sites.
+Claude Code WebFetch downloads the page locally and uses the routed model
+to extract information. Standalone Anthropic-hosted `web_fetch` and
+ChatGPT-hosted connectors use separate APIs.
+
+Codex quota and reset times appear in the account views whenever OpenAI
+reports the corresponding window. The account reset column shows how many
+unused credits are saved for later. Use **Accounts → r** on a local Codex
+account to inspect its free banked resets or confirm a redemption. Press
+**a** in that reset inventory to opt that account into automatic redemption,
+or set `autoRedeemReset: true` on its account entry. Newly added accounts start
+with automatic redemption off. MaxPool applies its shared weekly reset policy
+after a fresh quota reading, including its rules for expiring banked resets and
+an approaching natural refill.
+
+Token counts requested on the ChatGPT route are estimates. Claude Code
+Remote Control can steer the same running terminal session from a browser
+or app. Sessions launched on Anthropic's hosted workers use their own runtime.
+
+### Codex CLI and desktop on Mac
+
+Choose **Codex routing → Pool** in Maxbar, then start a new CLI process or
+restart the desktop app and open a new chat. MaxPool selects an eligible local
+ChatGPT account for the first turn and keeps the conversation on that account.
+This preserves provider-owned reasoning and tool state across turns. **Direct**
+restores your previous Codex provider for new chats. The Claude routing switch
+works independently. See the [Maxbar setup instructions](tools/maxbar/README.md).
+
+## Restart behavior
 
 When you confirm Restart, confirm Stop, press Ctrl-C, or send SIGTERM, alPool enters draining shutdown:
 
@@ -480,6 +602,16 @@ Weekly Claude quota is treated as long-horizon budget, not the same as the 5-hou
 - `critical`: avoided unless no healthier eligible route exists. This can be raw weekly usage or reset-aware pace pressure.
 - `exhausted`: unavailable until weekly reset or upstream recovery.
 
+For a fully exhausted Claude account whose last successful inventory check showed no resets available, MaxPool checks once a day. It also checks sooner on any of these:
+
+- the natural reset
+- a listing cooldown expiring
+- an observed claim
+- a check you request
+- the provider's Retry-After allowing it
+
+A failed inventory check goes back to the regular polling schedule. An outside redemption is usually seen within a day, or on the next check after you press `v` in Accounts and select a local account. The weekly usage bar on these accounts is also read once a day. When several accounts are due at once, MaxPool checks one per sweep. A provider rate limit can defer a check for up to six hours.
+
 The weekly usage bar shows raw upstream utilization and reset timing. Reset-aware burn rate is a separate pace signal used for routing pressure; it can mark an account as `Pace critical`, but only raw near-exhaustion or upstream rejection can show/block as `Wk exhausted`.
 
 ## How It Works
@@ -530,7 +662,7 @@ If monitoring is explicitly disabled with `quotaProbeEnabled:false`, the TUI say
 `quota off` instead of claiming it is probing.
 
 **Where do my tokens go?**
-They're stored locally in your config (file mode `0600`) and sent only to Anthropic — or, in the optional `all` profile, to GLM/Kimi if you supply those. Nothing else leaves your machine. Zero third-party dependencies.
+MaxPool stores credentials in the account's chosen pool config (file mode `0600`). Inference uses the selected provider's credential. A cloud login transfers the new credential to the authenticated linked pool, which handles renewal. MaxPool has zero third-party runtime dependencies.
 
 **How do I stop it?**
 Press `q` in the TUI (or Ctrl-C). It drains briefly, then exits.
@@ -541,6 +673,30 @@ alpool is a fork of [KarpelesLab/teamclaude](https://github.com/KarpelesLab/team
 by Mark Karpelès, substantially extended with rate-aware (use-it-or-lose-it)
 load balancing, interactive account & routing management, atomic credential
 storage, and resilient upstream-error handling. Thanks to the original authors.
+
+## Cap one existing terminal
+
+Check that the **serving local worker** returns `x-maxpool-session-cap-version: 1` on
+`GET /maxpool/ping`. A terminal using the pool route sends its full session UUID
+in `x-maxpool-session`. Use the same MaxPool config as the running worker.
+
+```sh
+maxpool session-cap arm "$terminal_uuid" 3
+maxpool session-cap status "$terminal_uuid"
+maxpool session-cap disarm "$terminal_uuid"
+```
+
+A named pool client adds `--caller NAME` to each command. A shared proxy key
+in strict-client mode uses `--caller legacy-key`. The default local anonymous
+caller omits it. Status includes the number of admitted client
+requests and whether an over-limit request was blocked. The cap takes effect
+on the next local `POST /v1/messages`. It persists through restarts until
+disarmed. Any in-flight requests admitted before arming run to completion.
+A fresh client retry consumes a slot. Requests past the cap receive a
+non-retryable 403 before forwarding. Internal upstream retries, token counts
+and account quota are separate. Terminals using a direct provider route bypass
+this local control.
+If an armed cap’s run directory goes missing, that terminal receives 403 until you disarm its cap.
 
 ## License
 

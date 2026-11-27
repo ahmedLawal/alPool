@@ -15,10 +15,9 @@ test('pool raises the per-family connect attempt timeout above Node 20\'s 250ms 
     'the 250ms default is raised (overridable via env)');
 });
 
-test('Node supports the raised family timeout across runtime defaults', () => {
-  const original = net.getDefaultAutoSelectFamilyAttemptTimeout();
-  try {
-    net.setDefaultAutoSelectFamilyAttemptTimeout(2000);
-    assert.equal(net.getDefaultAutoSelectFamilyAttemptTimeout(), 2000);
-  } finally { net.setDefaultAutoSelectFamilyAttemptTimeout(original); }
+test('MaxPool gives address families more time than the Node runtime default', () => {
+  // Node 20 uses 250ms and newer Node versions use 500ms. Both can cut off
+  // the slow fallback documented above. This process does not import index.js.
+  const runtimeDefault = net.getDefaultAutoSelectFamilyAttemptTimeout();
+  assert.ok(runtimeDefault > 0 && runtimeDefault < 2000);
 });

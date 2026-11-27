@@ -1,10 +1,15 @@
 import { createInterface } from 'node:readline';
+import { routingSources } from './routing-report.js';
+import { CAPACITY_BANDS } from './routing-service-analytics.js';
 import { TANK_MIN_UTIL } from './capacity-ledger.js';
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { fileURLToPath } from 'node:url';
 import { readFileSync, writeSync } from 'node:fs';
 import { isatty } from 'node:tty';
 import { homedir } from 'node:os';
-import { fetchProfile, loginOAuth, tokenFingerprint, isLoginCancelled, sameUser, sameAccountIdentity, organizationUnknownMatch, resolveOrganizations, suggestAccountName, knownDifferentOrg } from './oauth.js';
+import { fetchProfile, loginOAuth, tokenFingerprint, isLoginCancelled, sameUser, sameAccountIdentity, organizationUnknownMatch, resolveOrganizations, suggestAccountName } from './oauth.js';
+import { configuredAccountProvider, findAccountConfigIndex, findClaudeOAuthLoginIndex, isClaudeOAuthAccount, planClaudeOAuthLogin } from './account-config.js';
 import { appendEventLog, setConsoleStdoutSuppressed } from './event-log.js';
 import { sendLoginToPool } from './cloud-login.js';
 import { sendProviderToPool } from './cloud-login.js';
@@ -13,6 +18,7 @@ import { normalizeRemoteResets, resolveStickyBusyBudget } from './account-manage
 import { appliesTo } from './claude-reset-grants.js';
 import { LISTING_FRESH_MS } from './reset-timing.js';
 import { cacheUsageLabel, cacheUsageState } from './usage-label.js';
+import { subscriptionTermsFor } from './subscription-terms.js';
 
 // Running as the background service (tools/pool-service): set by its launchd plist.
 const serviceMode = () => process.env.MAXPOOL_SERVICE === '1';
@@ -152,6 +158,13 @@ const vw = s => strip(s).length;
 // Status/MRst/ARst/Quota start offsets are pure functions of these widths +
 // the 4-col row prefix, independent of the quota-bar width.
 const NAME_W = 20;         // a.name.slice(0, NAME_W).padEnd(NAME_W) — fits a full email like 2solarmax@gmail.com (19)
+const CACHE_W = 8;
+// On an 80-column display retain the reset and quota readings by shortening the name.
+// The analytics detail always displays the full name. Wider terminals show all 20 characters.
+function nameWidth(width) {
+  const compact = NAME_W - CACHE_W - 1;
+  return Math.min(NAME_W, compact + Math.max(0, width - 80));
+}
 const WHERE_W = 5;         // 'Local' / 'Cloud' — where the account is provisioned
 const PROVIDER_W = 9;      // providerLabel(a).padEnd(PROVIDER_W) — fits "Anthropic"
 const STATUS_W = 13;       // rpad(status, STATUS_W) — fits "throttled 59s"
@@ -190,7 +203,8 @@ function providerLabel(a) {
 function acctHeader(W) {
   const quota = W >= 88 ? 'Quota (used% · resets-in)' : 'Quota';
   return ROW_PREFIX
-    + 'Account'.padEnd(NAME_W) + ' '
+    + 'Account'.padEnd(nameWidth(W)) + ' '
+    + 'Cache 3h'.padStart(CACHE_W) + ' '
     + 'Where'.padEnd(WHERE_W) + ' '
     + 'Provider'.padEnd(PROVIDER_W) + ' '
     + 'Status'.padEnd(STATUS_W) + ' '
@@ -212,14 +226,14 @@ function lpadVis(s, w) {
  * Each extra bar costs its label gap ("  Fbl " or "  Wk  ") plus one bar width.
  * Under 70 columns only the session bar shows, 5 to 20 wide; from 70 the weekly
  * bar joins it, both 5 to 20 wide. The Fable bar joins only once all three can be
- * 9 wide (118 columns), the narrowest bar that still shows "100% 2d5h", and three
- * bars stop growing at 11 wide, so the row never passes column 124 and the tags
+ * 9 wide (127 columns), the narrowest bar that still shows "100% 2d5h", and three
+ * bars stop growing at 11 wide, so the row never passes column 133 and the tags
  * after the bars (cap, prefer, staleness) keep the room they have with two bars.
  * Narrower terminals keep today's two bars plus the "Fable NN%" tag.
  * When no account reports a session window, the session bar is left out: the
- * weekly bar always shows and the Fable bar joins it from 103 columns.
+ * weekly bar always shows and the Fable bar joins it from 112 columns.
  */
-const BAR_START = ROW_PREFIX.length + NAME_W + 1 + WHERE_W + 1 + PROVIDER_W + 1 + STATUS_W + 1 + MRST_W + 1 + ARST_W + 1 + 'Ses '.length;
+const barStart = width => ROW_PREFIX.length + nameWidth(width) + 1 + CACHE_W + 1 + WHERE_W + 1 + PROVIDER_W + 1 + STATUS_W + 1 + MRST_W + 1 + ARST_W + 1 + 'Ses '.length;
 const BAR_GAP = '  Wk  '.length;
 const BAR_MIN_W = 5;
 const BAR_MAX_W = 20;
@@ -228,9 +242,10 @@ const THREE_BAR_MAX_W = 11;
 function barLayout(W, showSession = true) {
   const showBoth = W >= 70 || !showSession;
   const others = (showSession ? 1 : 0) + (showBoth ? 1 : 0);
-  const showFable = W >= BAR_START + (others + 1) * FABLE_BAR_MIN_W + others * BAR_GAP;
+  const start = barStart(W);
+  const showFable = W >= start + (others + 1) * FABLE_BAR_MIN_W + others * BAR_GAP;
   const bars = others + (showFable ? 1 : 0);
-  const free = W - BAR_START - (bars - 1) * BAR_GAP;
+  const free = W - start - (bars - 1) * BAR_GAP;
   const fit = Math.floor(free / bars);
   const maxW = bars === 3 ? THREE_BAR_MAX_W : BAR_MAX_W;
   const bw = Math.max(BAR_MIN_W, Math.min(maxW, fit));
@@ -269,6 +284,13 @@ function truncate(s, w) {
   return visible < w ? out + ' '.repeat(w - visible) + RESET : out + RESET;
 }
 
+// How much history a Headroom figure really covers: the full window, or less just after a restart.
+function headroomSpan(r) {
+  const windowMs = Number.isFinite(r.windowMs) && r.windowMs > 0 ? r.windowMs : 900_000;
+  const span = Number.isFinite(r.observedMs) ? Math.min(windowMs, r.observedMs) : windowMs;
+  return span < 60_000 ? '<1m' : Math.round(span / 60_000) + 'm';
+}
+
 /** Fit a line to exactly w columns: truncate if too long, pad if too short. */
 /** Truncate only when too wide (no padding) — for header lines. */
 function truncLine(s, w) {
@@ -296,6 +318,36 @@ function formatReset(resetTs) {
   return rh > 0 ? `${days}d${rh}h` : `${days}d`;
 }
 
+function resetSummary(account) {
+  return account.quota?.codexResetCredits ?? account.codexResetCredits;
+}
+
+function codexResetCells(account, now = Date.now()) {
+  const reset = resetSummary(account);
+  let label = '-';
+  if (account.enabled !== false && Number.isInteger(reset?.available) && reset.available >= 0) {
+    label = String(reset.available);
+    const stale = reset.stale || account.refreshDead || account.subscriptionGone
+      || (reset.checkedAt != null && now - reset.checkedAt > LISTING_FRESH_MS);
+    if (stale) label += '?';
+    else label = reset.available > 0 ? green(label) : gray(label);
+  }
+  return rpad(gray('-'), MRST_W) + ' ' + rpad(label, ARST_W);
+}
+
+function codexLoginArgs(cli, name, account) {
+  const args = [cli, 'login', '--codex'];
+  if (name) args.push('--name', name);
+  if (account?.remote) args.push('--cloud', '--pool', account.remote.linkName);
+  else if (account) args.push('--local');
+  return args;
+}
+
+function canRedeemCodexCredit(credit, now = Date.now()) {
+  return credit?.status === 'available' && credit.supportedByPlan !== false
+    && (credit.expiresAt == null || credit.expiresAt > now);
+}
+
 function quotaLabel(ratio, resetTs, width) {
   const rst = formatReset(resetTs);
   if (ratio == null || isNaN(ratio)) return (rst || '-').slice(0, width);
@@ -313,6 +365,18 @@ function formatTokens(n) {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1)}M`;
   if (n >= 1_000) return `${Math.round(n / 1_000)}k`;
   return String(n);
+}
+
+const ANALYTICS_PERIODS = ['1h', '24h', '7d', 'all'];
+
+function cachePercent(window) {
+  if (!Number.isFinite(window?.hit)) return '—';
+  return Math.round(window.hit * 100) + '%' + (window.partial ? '*' : '');
+}
+
+function analyticsProvider(key) {
+  return { claude: 'Claude', glm: 'GLM', kimi: 'Kimi', codex: 'Codex' }[key]
+    || PROVIDER_LABELS[key] || key;
 }
 
 function formatMs(ms) {
@@ -366,12 +430,13 @@ function countdown(ts) {
  *  "how long each request takes" is not something the owner acts on. An idle
  *  account renders NOTHING.
  *
- *    2 live · 17 req/hr · 1 failed · 3 link drops
+ *    2 live · 17 req/hr · 1 failed · 3 slow connections to cloud
  *    17 req/hr                 working, idle this second
  *    (blank)                   resting — nothing to say
  *
- *  "link drops" (2026-11-12): the link to a team pool gave up, not the account —
- *  yellow, never folded into "failed".
+ *  "slow connection(s) to cloud" (renamed from "link drops", 2026-11-22, owner wording): the connection to the
+ *  team pool in the cloud gave out mid-request — the Mac's network, not the
+ *  account. Yellow, never folded into "failed", fades 15m after it clears.
  */
 function loadText(load) {
   const inflight = load?.current?.inFlight || 0;
@@ -392,7 +457,7 @@ function loadText(load) {
   if (cache) parts.push(cache);
   if (bounced) parts.push(dim(`${bounced} bounced`));
   if (failed) parts.push(red(`${failed} failed`));
-  if (linkFailed) parts.push(yellow(`${linkFailed} link drop${linkFailed === 1 ? '' : 's'}`));
+  if (linkFailed) parts.push(yellow(`${linkFailed} slow connection${linkFailed === 1 ? '' : 's'} to cloud`));
   return parts.join(' · ');
 }
 
@@ -693,7 +758,7 @@ export function applyProviderEnabledToConfig(config, name, enabled) {
   return { changed: true, previous };
 }
 
-export const __tuiTest = { applyProviderEnabledToConfig, formatReset, quotaLabel, bar, emptyBar, scopedWeeklyBar, barLayout, strip, loadText, countdown, acctHeader, fitLine, providerLabel, weeklyPolicyText, capText, capEffectivePct };
+export const __tuiTest = { applyProviderEnabledToConfig, formatReset, quotaLabel, bar, emptyBar, scopedWeeklyBar, barLayout, strip, loadText, countdown, acctHeader, fitLine, providerLabel, weeklyPolicyText, capText, capEffectivePct, codexLoginArgs };
 
 function timestamp() {
   return new Date().toLocaleTimeString('en-US', { hour12: false });
@@ -732,7 +797,8 @@ export function decideLoginTarget({ mirror, links, existing, accountUuid }) {
 }
 
 export class TUI {
-  constructor({ accountManager, config, saveConfig, syncAccounts, controlService = null, onQuit, onRestart, spawnDetached }) {
+  constructor({ accountManager, config, saveConfig, syncAccounts, controlService = null, onQuotaRecheck, onQuit, onRestart, spawnDetached,
+    codexResetDetails, redeemCodexReset, onSetCodexAutoRedeem }) {
     this.am = accountManager;
     // Runs the tmux detach for q in service mode; a seam so tests never start tmux.
     this._spawnDetached = spawnDetached || ((cmd, args) => {
@@ -742,8 +808,12 @@ export class TUI {
     this.saveConfig = saveConfig;
     this.syncAccounts = syncAccounts;
     this.control = controlService;
+    this.onQuotaRecheck = onQuotaRecheck;
     this.onQuit = onQuit;
     this.onRestart = onRestart;
+    this.codexResetDetails = codexResetDetails;
+    this.redeemCodexReset = redeemCodexReset;
+    this.onSetCodexAutoRedeem = onSetCodexAutoRedeem;
     this._startedAt = Date.now();   // the efficiency line's "since restart" window
     // Set by index.js after construction (a deferred closure, not a constructor literal —
     // avoids the const TDZ on applyUpdateIfReady, which is defined after `new TUI`).
@@ -753,6 +823,7 @@ export class TUI {
     this.log = [];           // completed activity entries
     this.active = new Map(); // in-flight requests
     this.mode = 'normal';    // normal | accounts | routing | capacity | select | input | confirm | providers | addtype
+    this.analyticsMetrics = new WeakMap();
     this.capacityWindow = 'wk'; // default weekly — the true tank (owner 2026-10-31); 'w' toggles to 5h
     // Hide disabled accounts from the table. With 8 dead/disabled accounts the live
     // ones scroll off the top; `h` collapses them to a one-line summary.
@@ -767,6 +838,8 @@ export class TUI {
     this.confirmTitle = '';
     this.confirmDetail = '';
     this.confirmCb = null;
+    this.confirmReturnMode = 'normal';
+    this.codexResets = null;
     this.frame = 0;
     this.running = false;
     this.timer = null;
@@ -1062,10 +1135,12 @@ export class TUI {
       case 'updates': this._keyUpdates(k); break;
       case 'capacity': this._keyCapacity(k); break;
       case 'people': this._keyPeople(k); break;
+      case 'analytics': this._keyAnalytics(k); break;
       case 'addtype': this._keyAddType(k); break;
       case 'select': this._keySelect(k); break;
       case 'input':  this._keyInput(k); break;
       case 'confirm': this._keyConfirm(k); break;
+      case 'codexResets': this._keyCodexResets(k); break;
     }
     this.forceRender();
   }
@@ -1116,6 +1191,8 @@ export class TUI {
       );
     } else if (k === 'u') {
       this.mode = 'updates';
+    } else if (k === 'v') {
+      this._openAnalytics();
     } else if (k === 'y') {
       this.mode = 'capacity';
     } else if (k === 'p') {
@@ -1238,73 +1315,153 @@ export class TUI {
     return ` Routing  ${cyan(routing)}${xpText}`;
   }
 
-  /** EFFICIENCY line (2026-11-15), directly under Routing: is the prompt cache holding,
-   *  and what are moves costing — Claude and GLM never blended. null with no traffic.
-   *  Colours are WARN-only proposals until a one-day baseline exists; a red names the
-   *  cause and the account.
-   *  Honest-efficiency rework (2026-11-17, audit findings 2-6):
-   *  - hit% never travels alone: writeShare (1.25·cc / 0.1·cr+1.25·cc+in) rides beside
-   *    it — a 91% hit line can carry writes worth half the spend, and that is the number
-   *    that hid the cold-hop waste. Yellow >40%, red >60% (Claude).
-   *  - moves split cross-family (the prompt re-wrote wholesale; drives the red alarm)
-   *    vs same-family (near-free: z.ai's cache is shared across its accounts).
-   *  - miss is per provider — GLM and Claude tokenizers differ ~1.6x, a blended sum is
-   *    unit-inconsistent.
-   *  - waits say what they count: busy-bounce waits only (queue holds book 0 here). */
-  _efficiencyLine(W = 80, now = Date.now()) {
-    const eff = this.am.efficiencyOverall?.('last15m', now);
-    if (!eff) return null;
-    const { claude: c, glm: g } = eff;
-    const served = c.served + g.served;
-    const bounced = c.bounced + g.bounced;
-    if (served + bounced === 0) return null;
+  /** Keep the two cache windows paired with each provider in the overview. */
+  _cacheLine(W = 80, now = Date.now()) {
+    const recent = this.am.efficiencyOverall?.('last15m', now);
+    if (!recent) return null;
+    const day = this.am.efficiency24h?.(now) || {};
+    const dayHit = group => group?.hit != null && group.served >= 20 ? group.hit : null;
+    const groups = [['claude', 'Claude'], ['glm', 'GLM']];
+    if (recent.codex || day.codex) groups.push(['codex', 'Codex']);
+    const hasDay = groups.some(([key]) => dayHit(day[key]) != null);
+    if (!hasDay && groups.every(([key]) => !(recent[key]?.served || recent[key]?.bounced))) return null;
     const sinceMs = now - (this._startedAt ?? now);
     const since = sinceMs < 15 * 60_000 ? dim(`  since restart ${Math.max(1, Math.round(sinceMs / 60_000))}m`) : '';
-    if (c.lowVolume && g.lowVolume) return truncLine(` Cache    ${dim('— (little traffic)')}${since}`, W);
-    const pctTxt = x => `${Math.round(x * 100)}%`;
-    const parts = [];
-    if (c.hit != null) parts.push(`Claude ${c.lowVolume ? dim(pctTxt(c.hit)) : pctTxt(c.hit)}${c.writeShare != null ? ` (w/ ${pctTxt(c.writeShare)} of cost)` : ''}`);
-    if (g.hit != null) parts.push(`GLM ${g.lowVolume ? dim(pctTxt(g.hit)) : pctTxt(g.hit)}`);
-    const missTxt = t => t >= 1e6 ? `${(t / 1e6).toFixed(1)}M` : `${Math.round(t / 1000)}k`;
-    if (c.hit != null || c.missTokens) parts.push(`Claude miss ${missTxt(c.missTokens)} tok`);
-    if (g.hit != null || g.missTokens) parts.push(`GLM miss ${missTxt(g.missTokens)} tok`);
-    const cause = k => c.movedByCause[k] + g.movedByCause[k];
-    const per100 = n => (served ? Math.round(n * 100 / served) : 0);
-    const cross = (c.movedCross || 0) + (g.movedCross || 0);
-    // Causes list only what happened — a row of zeros is width the line cannot spare.
-    const causeTxt = ['busy', 'balance', 'wall', 'link', 'other'].filter(k => cause(k) > 0).map(k => ` · ${k} ${cause(k)}`).join('');
-    parts.push(`cross-moves ${per100(cross)}/100 (same ${(c.movedSame || 0) + (g.movedSame || 0)}${causeTxt})`);
-    const bounceShare = bounced / (served + bounced);
-    if (bounced) parts.push(`bounced ${pctTxt(bounceShare)}`);
-    const glmBusy = g.movedByCause.busy || 0;
-    if (glmBusy) parts.push(`glm busy-bounced ${glmBusy}`);
-    const waited = c.waited + g.waited;
-    if (waited) parts.push(`busy-bounce waits ${waited} (avg ${((c.waitMs + g.waitMs) / waited / 1000).toFixed(1)}s)`);
+    if (!hasDay && groups.every(([key]) => !recent[key] || recent[key].lowVolume)) {
+      return truncLine(` Cache    ${dim('— (little traffic)')}${since}`, W);
+    }
+    const pct = hit => hit == null ? dim('—') : `${Math.round(hit * 100)}%`;
+    const parts = groups.map(([key, label]) => {
+      const period = recent[key];
+      const short = pct(period?.hit);
+      return `${label} ${period?.lowVolume && period.hit != null ? dim(short) : short}/${pct(dayHit(day[key]))}`;
+    });
+    const figures = `${dim('[15m/24h]')}  ${parts.join(' · ')}`;
 
-    // RED — the first cause that applies, named with the account behind it.
-    const wtm = c.waitThenMoved + g.waitThenMoved;
+    const claude = recent.claude;
+    const hour = this.am.efficiencyOverall('last1h', now).claude;
+    const drift = !claude.lowVolume && !hour.lowVolume && claude.hit != null && hour.hit != null && hour.hit - claude.hit >= 0.15;
+    const severe = !claude.lowVolume && claude.hit != null && claude.hit < 0.5;
+    if (severe) {
+      const account = this._worstCacheAccount() || '?';
+      const prefix = ` ${red('Cache')}    `;
+      const line = `${prefix}${red(`⚠ Claude ${pct(claude.hit)} on ${account}`)} · ${figures}`;
+      if (vw(line) <= W) return truncLine(line + since, W);
+      return truncLine(`${prefix}${figures} · ${red(`⚠ ${account}`)}`, W);
+    }
+    const warn = (!claude.lowVolume && claude.hit != null && claude.hit < 0.7) || drift;
+    return truncLine(` ${warn ? yellow('Cache') : green('Cache')}    ${figures}${since}`, W);
+  }
+
+  _missTxt(t) {
+    if (t == null) return '—';
+    return t >= 1e6 ? `${(t / 1e6).toFixed(1)}M tok` : `${Math.round(t / 1000)}k tok`;
+  }
+
+  /** The moves half of the old efficiency line: causes only, no cache figures.
+   *  cross/100 is the costly signal (the prompt re-wrote wholesale on the new
+   *  family). same-family moves split by WHY they left the holder — outscored (the
+   *  sibling won on load), hold-ceiling (the depth cap released it), released (a
+   *  hold gate let go) — so a wave of moves names its driver instead of a bare
+   *  count. "glm moved-busy" (renamed from the mislabeled "busy-bounced": these
+   *  are moves, not bounces) stays as the GLM capacity note. */
+  _movesLine(W = 80, now = Date.now()) {
+    const eff = this.am.efficiencyOverall?.('last15m', now);
+    if (!eff) return null;
+    const groups = [eff.claude, eff.glm, eff.codex].filter(Boolean);
+    const total = field => groups.reduce((sum, group) => sum + (group[field] || 0), 0);
+    const by = (field, key) => groups.reduce((sum, group) => sum + (group[field]?.[key] || 0), 0);
+    const served = total('served');
+    const bounced = total('bounced');
+    if (served + bounced === 0) return null;
+    if (served === 0) return truncLine(` Moves   ${dim('— (no served traffic)')}`, W);
+    const pctTxt = x => `${Math.round(x * 100)}%`;
+    const per100 = n => Math.round(n * 100 / served);
+    const cross = total('movedCross');
+    const same = total('movedSame');
+    const why = k => by('movedByWhy', k);
+    const parts = [`cross ${per100(cross)}/100`];
+    if (same) {
+      const whyTxt = ['outscored', 'holdCeiling', 'released', 'other'].filter(k => why(k) > 0)
+        .map(k => `${k === 'holdCeiling' ? 'hold-ceiling' : k} ${why(k)}`).join(' · ');
+      parts.push(`same ${same}${whyTxt ? ` (${whyTxt})` : ''}`);
+    }
+    const cause = k => by('movedByCause', k);
+    const causeTxt = ['busy', 'balance', 'wall', 'link'].filter(k => cause(k) > 0).map(k => `${k} ${cause(k)}`).join(' · ');
+    if (causeTxt) parts.push(causeTxt);
+    const bounceShare = bounced / (served + bounced);
+    if (bounced) parts.push(`bounced ${pctTxt(bounceShare)}${bounceShare > 0.05 ? dim(` (worst: ${this._mostBouncedAccount(now) || '?'})`) : ''}`);
+    const glmBusy = eff.glm?.movedByCause?.busy || 0;
+    if (glmBusy) parts.push(`glm moved-busy ${glmBusy}`);
+    const waited = total('waited');
+    if (waited) parts.push(`busy-waits ${waited} (avg ${(total('waitMs') / waited / 1000).toFixed(1)}s)`);
+
+    // RED — moves/bounces only (cache health lives on the Cache line).
+    const wtm = total('waitThenMoved');
     let red_ = null;
-    if (!c.lowVolume && c.hit != null && c.hit < 0.5) red_ = `Claude ${pctTxt(c.hit)} on ${this._worstCacheAccount() || '?'}`;
-    else if (!c.lowVolume && c.writeShare != null && c.writeShare > 0.6) red_ = `write share ${pctTxt(c.writeShare)} of cost on ${this._worstCacheAccount() || '?'}`;
-    else if (per100(cross) > 2) red_ = `cross moves ${per100(cross)}/100 — most refusals on ${this._mostBouncedAccount(now) || '?'}`;
+    if (per100(cross) > 2) red_ = `cross moves ${per100(cross)}/100 — most refusals on ${this._mostBouncedAccount(now) || '?'}`;
     else if (bounceShare > 0.1) red_ = `${pctTxt(bounceShare)} bounced — most on ${this._mostBouncedAccount(now) || '?'}`;
     else if (wtm * 100 / Math.max(1, served) > 0.5) red_ = `${wtm} waits still moved — on ${this._mostBouncedAccount(now) || '?'}`;
-    if (red_) return truncLine(` ${red('Cache')}    ${red(`⚠ ${red_}`)} ${dim('·')} ${parts.join(' · ')}  ${dim('[15m]')}${since}`, W);
-    // YELLOW — Claude below 70%, write share over 40% of cost, drifting 15+ points
-    // under its hour, or waits are common.
-    const hour = this.am.efficiencyOverall('last1h', now).claude;
-    const drift = !c.lowVolume && !hour.lowVolume && c.hit != null && hour.hit != null && hour.hit - c.hit >= 0.15;
-    const warn = (!c.lowVolume && c.hit != null && c.hit < 0.7)
-      || (!c.lowVolume && c.writeShare != null && c.writeShare > 0.4)
-      || drift || waited > 0.25 * served;
-    return truncLine(` ${warn ? yellow('Cache') : green('Cache')}    ${parts.join(' · ')}  ${dim('[15m]')}${since}`, W);
+    if (red_) {
+      const metrics = parts.join(' · ');
+      const warning = red(`⚠ ${red_}`);
+      const line = ` ${red('Moves')}   ${warning} · ${metrics}  ${dim('[15m]')}`;
+      return truncLine(vw(line) <= W ? line : ` ${red('Moves')}   ${dim('[15m]')} ${metrics} · ${warning}`, W);
+    }
+    const warn = per100(cross) > 1 || bounceShare > 0.05;
+    return truncLine(` ${warn ? yellow('Moves') : green('Moves')}   ${parts.join(' · ')}  ${dim('[15m]')}`, W);
+  }
+
+  /** Are the accounts keeping up right now? Reads the router's own hold of requests (waiting for
+   *  capacity), never upstream latency. Judged from the worst worker that reports it. */
+  _capacityLine(W = 80, now = Date.now()) {
+    let report;
+    try { report = routingSources(this.am, now); } catch { return null; }
+    const rank = { short: 3, tight: 2, ok: 1, quiet: 0 };
+    // Sanitized at ingress (routingSources): numbers are finite, states are members of the set,
+    // and a worker whose report carries no usable recent block is excluded here.
+    const rows = report.filter(s => s.report?.recent && !s.stale && Object.hasOwn(rank, s.report.recent.state));
+    if (!rows.length) return null;
+    const worst = rows.reduce((a, b) => (rank[b.report.recent.state] > rank[a.report.recent.state] ? b : a));
+    const r = worst.report.recent;
+    // A worker that reports no headroom (older link, malformed block) must not vanish silently:
+    // name how many are excluded so "Keeping up" is never read as all-workers-all-clear.
+    const missing = report.length - rows.length;
+    const hint = missing > 0 ? ` ${dim('· ' + missing + ' not reporting')}` : '';
+    const where = (worst === report[0] ? '' : ` ${dim('on ' + worst.name)}`) + hint;
+    // A remote verdict can be up to the 5-minute freshness cutoff old, and its oldest-wait figure
+    // only moves when that worker sends a new report.
+    const age = worst === report[0] ? 0 : Math.max(0, now - worst.report.asOf);
+    const aged = age > 60_000 ? ` ${dim(Math.round(age / 60_000) + 'm old')}` : '';
+    const time = n => !Number.isFinite(n) ? '—' : n < 1000 ? n + 'ms' : n < 60_000 ? (n / 1000).toFixed(n < 10_000 ? 1 : 0) + 's' : Math.round(n / 60_000) + 'm';
+    const label = `${dim('[' + headroomSpan(r) + ']')}`;
+    if (r.state === 'quiet') {
+      // Quiet still says what is held right now (a hold is direct evidence at any volume), carries
+      // the span, and says how many workers reported no headline.
+      const bits = [];
+      if (r.pending) bits.push(`${r.pending} waiting, oldest ${time(r.oldestWaitMs)}`);
+      if (missing > 0) bits.push(`${missing} not reporting`);
+      const inner = bits.length ? ' · ' + bits.join(' · ') : '';
+      const on = worst === report[0] ? '' : ` ${dim('on ' + worst.name)}`;
+      return truncLine(` ${dim('Headroom')}  ${dim('— (little traffic' + inner + ')')}  ${label}${on}`, W);
+    }
+    const parts = [(r.pending ? `${r.pending} waiting, oldest ${time(r.oldestWaitMs)}` : ''),
+      `${r.queuedRequests || 0} of ${r.requests || 0} waited`,
+      (r.queuedRequests ? `longest ≤${time(r.longestWaitMs)}` : ''),
+      (r.capacityDenied ? `${r.capacityDenied} refused` : '')].filter(Boolean);
+    const text = { ok: green('Keeping up'), tight: yellow('Getting tight'), short: red('Short of accounts') }[r.state];
+    const head = { ok: green('Headroom'), tight: yellow('Headroom'), short: red('Headroom') }[r.state];
+    const build = () => ` ${head}  ${text}  ${label}${aged}  ${parts.join(' · ')}${where}`;
+    // Keep the state and what is waiting; shed the least urgent figures when the terminal is narrow.
+    while (parts.length > 1 && vw(build()) > W) parts.pop();
+    return truncLine(build(), W);
   }
 
   /** The Claude row with the lowest cache share in the window (enough volume only). */
   _worstCacheAccount() {
     let worst = null;
     for (const a of this.am.accounts) {
-      if (a.enabled === false || a.type === 'provider') continue;
+      if (a.enabled === false || a.type === 'provider' || a.provider === 'codex') continue;
       const e = this._accountLoad(a)?.last15m?.efficiency;
       if (e && !e.lowVolume && e.hit != null && (!worst || e.hit < worst.hit)) worst = { name: a.name, hit: e.hit };
     }
@@ -1414,6 +1571,12 @@ export class TUI {
         'Opens a browser. Logging into an account that\'s already added (same user, same organization) RE-AUTHENTICATES it in place (revives a reauth/error account) — no duplicate. Another organization of the same user, or a new user, is added as a new account.',
         () => this._doLogin(),
       );
+    } else if (k === 'c' && this.am.accounts.some(a => a.provider === 'codex')) {
+      this._startSelection('codexLogin');
+    } else if (k === 'r' && this.codexResetDetails && this.am.accounts.some(a => a.provider === 'codex' && !a.remote)) {
+      this._startSelection('codexResets');
+    } else if (k === 'v' && this.onQuotaRecheck) {
+      this._startSelection('check quota');
     } else if (k === 'n' && this.am.accounts.length > 0) {
       this._startSelection('rename');
     } else if (k === 't' && this.am.accounts.length > 0) {
@@ -1431,13 +1594,14 @@ export class TUI {
   }
 
   // ── unified add-account flow ────────────────────────────────────────────────
-  // Four account types, two credential sources. Every path lands here so there is
+  // Every account type lands here so there is
   // exactly ONE thing to learn: press `a`, pick a type, supply a credential.
   static ADD_TYPES = [
     { key: '1', id: 'anthropic-oauth', label: 'Anthropic subscription', hint: 'log in with a browser (Max / Pro plan)' },
     { key: '2', id: 'anthropic-key',   label: 'Anthropic API key',      hint: 'pay-per-token key from console.anthropic.com' },
     { key: '3', id: 'zai',             label: 'GLM (z.ai) API key',     hint: '' },
     { key: '4', id: 'kimi',            label: 'Kimi (Moonshot) API key', hint: '' },
+    { key: '5', id: 'chatgpt',         label: 'ChatGPT subscription',   hint: 'log in with a browser' },
   ];
 
   _keyAddType(k) {
@@ -1447,6 +1611,12 @@ export class TUI {
   }
 
   _addAccountOfType(typeId) {
+    if (typeId === 'chatgpt') {
+      this.mode = 'accounts';
+      this._confirm('Connect ChatGPT?', 'Choose where to save the account, then sign in with your browser.',
+        () => this._doChatGPTLogin());
+      return;
+    }
     if (typeId === 'anthropic-oauth') {
       this.mode = 'accounts';
       this._confirm(
@@ -1508,8 +1678,7 @@ export class TUI {
       buf.push(`   ${bold(t.key)}  ${t.label.padEnd(26)}${dim(t.hint || '')}`);
     }
     buf.push('');
-    buf.push(dim('   Fixing an account that says "reauth"? Pick 1 and log in as that account.'));
-    buf.push(dim('   It repairs the existing row, it does not add a second one.'));
+    buf.push(dim('   Reconnect from Accounts: l for Claude, c for ChatGPT.'));
     buf.push('');
     // Kept verbatim from the deleted Providers panel — the only place that explained
     // BOTH credential sources and the gcloud command a non-owner needs.
@@ -1680,6 +1849,8 @@ export class TUI {
     } else if (k === 'c' || k === 'C') {
       // Cycle the peak weekly cap: off → 25% → 50% → 75% → never-during-peak.
       this._cyclePeakCap();
+    } else if (k === 'o' && this.am.accounts.some(a => a.provider === 'codex')) {
+      this._toggleChatGPTSessionRouting().catch(error => this._addLog(`Could not save: ${error.message}`));
     } else if (k === 'g' || k === 'k') {
       // Per-provider Claude→provider fallback. Only affects routing under `sticky`
       // mode — under balance/prefer-* the mode itself controls eligibility. Still
@@ -1697,6 +1868,22 @@ export class TUI {
     } else if (k === 'esc' || k === 'q') {
       this.mode = 'normal';
     }
+  }
+
+  async _toggleChatGPTSessionRouting() {
+    const next = this.am._sessionRoutingFor('codex') === 'same-provider' ? 'cross-provider' : 'same-provider';
+    const previous = this.config.scheduler;
+    const scheduler = { ...previous };
+    scheduler.providers = { ...scheduler.providers, codex: { ...scheduler.providers?.codex, sessionRouting: next } };
+    this.config.scheduler = scheduler;
+    try {
+      await this.saveConfig(this.config);
+    } catch (error) {
+      if (this.config.scheduler === scheduler) this.config.scheduler = previous;
+      throw error;
+    }
+    this.am.scheduler.providers = { ...this.am.scheduler.providers, codex: scheduler.providers.codex };
+    this._addLog(next === 'same-provider' ? 'ChatGPT sessions stay on ChatGPT' : 'ChatGPT sessions can switch providers');
   }
 
   /** Cycle ONE provider's Claude→provider setting. Turning it ON is the risky direction
@@ -1880,7 +2067,10 @@ export class TUI {
         this.mode = 'normal';
         return;
       }
-      if (this.selAction === 'prefer') {
+      if (this.selAction === 'check quota') {
+        this.mode = 'accounts';
+        this._addLog(this.onQuotaRecheck(account));
+      } else if (this.selAction === 'prefer') {
         if (account.type === 'provider') {
           this._addLog('Manual preference is available only for Claude accounts');
           return;
@@ -1922,6 +2112,11 @@ export class TUI {
         this.inputBuf = '';
         this.inputSensitive = false;
         this.inputCb = value => this._doRename(targetIdx, String(value || '').trim());
+      } else if (this.selAction === 'codexLogin') {
+        this._confirm('Reconnect ChatGPT?', `Open browser for "${account.remote?.remoteName || account.name}".`,
+          () => this._doChatGPTLogin(account), 'accounts');
+      } else if (this.selAction === 'codexResets') {
+        this._showCodexResets(account).catch(error => this._addLog(`Could not read resets: ${error.message}`));
       } else if (this.selAction === 'cap') {
         const targetIdx = this.selIdx;
         const current = account.name;
@@ -1951,9 +2146,10 @@ export class TUI {
   _startSelection(action) {
     const selectable = this._selectableIndexes(action);
     if (!selectable.length) {
+      const unavailable = action === 'check quota' ? 'No local Claude subscription to check'
+        : 'No configurable account is available for this action';
       this._addLog(action === 'prefer'
-        ? 'No enabled Claude account is available for manual preference'
-        : 'No configurable account is available for this action');
+        ? 'No enabled Claude account is available for manual preference' : unavailable);
       return;
     }
     this.mode = 'select';
@@ -1998,7 +2194,11 @@ export class TUI {
     return this._displayOrder()
       .map(index => ({ account: this.am.accounts[index], index }))
       .filter(({ account }) => {
+        if (action === 'check quota') return account.type === 'oauth' && account.provider !== 'codex' && account.credential
+          && !account.remote && !account.poolBenchedBy && !account.refreshDead;
         if (action === 'prefer') return account.type !== 'provider' && account.enabled;
+        if (action === 'codexLogin') return account.provider === 'codex';
+        if (action === 'codexResets') return account.provider === 'codex' && !account.remote;
         // Enable/disable works on EVERY row — including a session-created provider,
         // where it is the DURABLE action (exportRuntimeProviders persists `enabled`,
         // and the header path never re-enables a row the user benched).
@@ -2039,18 +2239,20 @@ export class TUI {
     }
   }
 
-  _confirm(title, detail, cb) {
+  _confirm(title, detail, cb, returnMode = 'normal') {
     this.mode = 'confirm';
     this.confirmTitle = title;
     this.confirmDetail = detail;
     this.confirmCb = cb;
+    this.confirmReturnMode = returnMode;
   }
 
   _clearConfirm() {
-    this.mode = 'normal';
+    this.mode = this.confirmReturnMode;
     this.confirmTitle = '';
     this.confirmDetail = '';
     this.confirmCb = null;
+    this.confirmReturnMode = 'normal';
   }
 
   // ── account operations ─────────────────────────────
@@ -2071,6 +2273,120 @@ export class TUI {
     } catch (e) {
       this._addLog(`Sync failed: ${e.message}`);
     }
+  }
+
+  async _doChatGPTLogin(account) {
+    const wasRunning = this.running;
+    setConsoleStdoutSuppressed(true);
+    try {
+      if (wasRunning) await this.handOff();
+      const name = account
+        ? account.remote?.remoteName || account.name
+        : String(await this._ask('ChatGPT account name (optional): ') || '').trim();
+      const cli = fileURLToPath(new URL('./index.js', import.meta.url));
+      const child = spawn(process.execPath, codexLoginArgs(cli, name, account), { stdio: 'inherit' });
+      const [code] = await once(child, 'exit');
+      if (code !== 0) {
+        this._addLog('ChatGPT sign-in did not finish');
+        return;
+      }
+      await this.syncAccounts?.();
+      await Promise.allSettled((this.am.poolLinks || []).map(link => link.poll()));
+    } finally {
+      setConsoleStdoutSuppressed(false);
+      if (wasRunning) this.start();
+    }
+  }
+
+  async _showCodexResets(account, notice = '') {
+    const state = { account, credits: [], selected: 0, busy: true, notice };
+    this.codexResets = state;
+    this.mode = 'codexResets';
+    this.forceRender();
+    try {
+      const result = await this.codexResetDetails(account.name);
+      if (result.error) state.notice = `Could not read resets: ${result.error}`;
+      else state.credits = (result.credits || []).filter(credit => canRedeemCodexCredit(credit));
+    } catch (error) {
+      state.notice = `Could not read resets: ${error.message}`;
+    } finally {
+      state.busy = false;
+      if (this.codexResets === state) this.forceRender();
+    }
+  }
+
+  _keyCodexResets(k) {
+    const state = this.codexResets;
+    if (k === 'esc' || k === 'q') {
+      this.codexResets = null;
+      this.mode = 'accounts';
+      return;
+    }
+    if (!state || state.busy) return;
+    if (k === 'up' || k === 'k') state.selected = Math.max(0, state.selected - 1);
+    else if (k === 'down' || k === 'j') state.selected = Math.min(Math.max(0, state.credits.length - 1), state.selected + 1);
+    else if (k === 'r') {
+      this._showCodexResets(state.account).catch(error => this._addLog(`Could not read resets: ${error.message}`));
+    } else if (k === 'enter' && this.redeemCodexReset) {
+      const credit = state.credits[state.selected];
+      if (state.account.enabled === false || !canRedeemCodexCredit(credit)) {
+        state.notice = 'This reset cannot be redeemed.';
+        return;
+      }
+      this._confirm('Redeem this reset?', 'Uses one banked reset and refreshes eligible Codex limits.',
+        async () => {
+          state.busy = true;
+          let notice;
+          try {
+            const result = await this.redeemCodexReset(state.account.name, credit.id);
+            notice = result.redeemed ? 'Reset redeemed.' : `Reset not redeemed: ${result.reason || result.error || 'provider declined'}`;
+          } catch (error) {
+            notice = `Could not redeem reset: ${error.message}`;
+          }
+          if (this.codexResets === state) await this._showCodexResets(state.account, notice);
+        }, 'codexResets');
+    } else if (k === 'a' && this.onSetCodexAutoRedeem) {
+      const enabled = state.account.autoRedeemReset === true;
+      this._confirm(enabled ? 'Turn off automatic resets?' : 'Allow automatic resets?',
+        enabled ? 'Banked resets remain available for manual use.' : 'Allow the pool to redeem eligible resets for this account.',
+        async () => {
+          try {
+            await this.onSetCodexAutoRedeem(state.account.name, !enabled);
+            state.account.autoRedeemReset = !enabled;
+            state.notice = enabled ? 'Automatic resets off.' : 'Automatic resets on.';
+          } catch (error) {
+            state.notice = `Could not save settings: ${error.message}`;
+          }
+          this.forceRender();
+        }, 'codexResets');
+    }
+  }
+
+  _renderCodexResets(maxRows) {
+    const state = this.codexResets;
+    const out = ['', ` ${bold('Codex resets')}  ${state.account.name}`];
+    const summary = resetSummary(state.account);
+    if (Number.isInteger(summary?.available)) {
+      const balance = summary.available + (summary.available === 1 ? ' banked reset' : ' banked resets');
+      out.push(' ' + balance);
+    }
+    const quota = state.account.quota;
+    const windows = [];
+    if (quota.unified5h != null) windows.push(`5h ${quotaLabel(quota.unified5h, quota.unified5hReset, 20)}`);
+    if (quota.unified7d != null) windows.push(`Weekly ${quotaLabel(quota.unified7d, quota.unified7dReset, 20)}`);
+    if (windows.length) out.push(` ${windows.join('  ·  ')}`);
+    if (state.notice) out.push(` ${state.notice.replace(/[\x00-\x1f\x7f-\x9f]/g, '')}`);
+    if (state.busy) out.push(dim(' Reading reset inventory…'));
+    else if (state.credits.length === 0) out.push(dim(' No reset details available'));
+    const visible = Math.max(1, maxRows - out.length);
+    const start = Math.max(0, state.selected - visible + 1);
+    for (const [offset, credit] of state.credits.slice(start, start + visible).entries()) {
+      const title = String(credit.title || 'Usage reset').replace(/[\x00-\x1f\x7f-\x9f]/g, '').slice(0, 34);
+      const expiry = credit.expiresAt == null ? '' : formatReset(credit.expiresAt);
+      const status = 'Banked';
+      out.push(` ${start + offset === state.selected ? '›' : ' '} ${title}  ${dim(status + (expiry ? ' · expires in ' + expiry : ''))}`);
+    }
+    return out;
   }
 
   // Browser OAuth login — the SAME flow re-authenticates an existing account (matched
@@ -2156,10 +2472,10 @@ export class TUI {
     // Message honors the ACTUAL result: if a manually-typed name collided with a
     // different existing account, upsert updates in place → "Re-authenticated", never
     // a false "Added new account".
-    const { updated } = await this._upsertOAuthAccount({ creds, profile, name, source: 'login' });
+    const { updated, name: savedName = name } = await this._upsertOAuthAccount({ creds, profile, name, source: 'login' });
     process.stdout.write(updated
-      ? `\nRe-authenticated "${name}". Returning to maxpool…\n`
-      : `\nAdded new account "${name}". Returning to maxpool…\n`);
+      ? `\nRe-authenticated "${savedName}". Returning to maxpool…\n`
+      : `\nAdded new account "${savedName}". Returning to maxpool…\n`);
   }
 
   // One readline question → answer string.
@@ -2179,7 +2495,8 @@ export class TUI {
     // pool saved the account before organizations were recorded) still owns the
     // login when it is the only same-user mirror: re-authenticate it rather than
     // add a second row. Two known orgs never alias.
-    const mirrors = this.am.accounts.filter(a => a.remote && a.enabled !== false && sameUser({ accountUuid: a.remoteUuid }, profile));
+    const mirrors = this.am.accounts.filter(a => a.remote && a.enabled !== false
+      && configuredAccountProvider(a) === 'anthropic' && sameUser({ accountUuid: a.remoteUuid }, profile));
     return mirrors.find(a => sameAccountIdentity({ accountUuid: a.remoteUuid, organizationUuid: a.remoteOrganizationUuid }, profile))
       || (profile.organizationUuid && mirrors.filter(a => !a.remoteOrganizationUuid).length === 1
         ? mirrors.find(a => !a.remoteOrganizationUuid) : null);
@@ -2243,20 +2560,17 @@ export class TUI {
 
     const loc = this._configLocation(account);
     if (loc) {
-      const prev = this.config[loc.array][loc.index].capUtilization ?? null;
-      const prevMode = this.config[loc.array][loc.index].capMode ?? null;
-      if (cap == null) delete this.config[loc.array][loc.index].capUtilization;
-      else this.config[loc.array][loc.index].capUtilization = cap;
-      if (mode == null) delete this.config[loc.array][loc.index].capMode;
-      else this.config[loc.array][loc.index].capMode = mode;
+      const before = this.config[loc.array][loc.index];
+      const entry = { ...before };
+      if (cap == null) delete entry.capUtilization;
+      else entry.capUtilization = cap;
+      if (mode == null) delete entry.capMode;
+      else entry.capMode = mode;
+      this.config[loc.array][loc.index] = entry;
       try {
-        await this.saveConfig(this.config);
+        await this.saveConfig(this.config, { collection: loc.array, before, after: entry, fields: ['capUtilization', 'capMode'] });
       } catch (error) {
-        // rollback both config and (below) skip the live apply
-        if (prev == null) delete this.config[loc.array][loc.index].capUtilization;
-        else this.config[loc.array][loc.index].capUtilization = prev;
-        if (prevMode == null) delete this.config[loc.array][loc.index].capMode;
-        else this.config[loc.array][loc.index].capMode = prevMode;
+        this.config[loc.array][loc.index] = before;
         throw error;
       }
     }
@@ -2295,53 +2609,33 @@ export class TUI {
     const cfgIdx = loc.index;
     const cfgArray = loc.array;
     const old = account.name;
-    const prev = this.config[cfgArray][cfgIdx].name;
-    this.config[cfgArray][cfgIdx].name = newName;
-    if (this.config.routing?.preferredAccount === old) this.config.routing.preferredAccount = newName;
+    const before = this.config[cfgArray][cfgIdx];
+    const entry = { ...before, name: newName };
+    const wasPreferred = this.config.routing?.preferredAccount === old;
+    this.config[cfgArray][cfgIdx] = entry;
+    if (wasPreferred) this.config.routing.preferredAccount = newName;
     try {
-      await this.saveConfig(this.config);
+      await this.saveConfig(this.config, { collection: cfgArray, before, after: entry, fields: ['name'] });
     } catch (error) {
-      this.config[cfgArray][cfgIdx].name = prev;
+      this.config[cfgArray][cfgIdx] = before;
+      if (wasPreferred) this.config.routing.preferredAccount = old;
       throw error;
     }
     account.name = newName; // update the running account manager
     this._addLog(`Renamed "${old}" → "${newName}"`);
   }
 
-  // Upsert an OAuth account into config + the running manager. Dedupes by
-  // user + organization, then name. Shared by import and browser login.
+  // Upsert Claude OAuth into config and the running manager.
   async _upsertOAuthAccount({ creds, profile, name, source, verb = 'Added' }) {
-    if (!name) name = suggestAccountName(this.config.accounts, profile);
-    const entry = {
-      name, type: 'oauth', source,
-      accountUuid: profile?.accountUuid || null,
-      organizationUuid: profile?.organizationUuid || null,
-      accessToken: creds.accessToken,
-      refreshToken: creds.refreshToken,
-      expiresAt: creds.expiresAt,
-    };
-
-    // Identity first; the name only picks up rows that cannot carry an identity
-    // (saved before uuids were stored). A row of the SAME USER with a KNOWN,
-    // DIFFERENT organization never matches by name: its tokens are its own.
-    let idx = this.config.accounts.findIndex(a => sameAccountIdentity(a, entry));
-    if (idx < 0) idx = this.config.accounts.findIndex(a => a.name === name && !knownDifferentOrg(a, entry));
+    const { index: idx, entry } = planClaudeOAuthLogin(this.config.accounts, { creds, profile, name, source },
+      [...(this.config.providers || []), ...this.am.accounts]);
+    name = entry.name;
 
     if (idx >= 0) {
       const previous = this.config.accounts[idx];
-      entry.enabled = previous.enabled;
       this.config.accounts[idx] = entry;
-      // Update the AccountManager to the FRESH tokens BEFORE persisting. The
-      // saveConfig writer (index.js) derives the ON-DISK tokens from the
-      // AccountManager, not from config.accounts — so persisting first writes the
-      // STALE pre-re-auth token (typically the dead one we're re-authing away from)
-      // to disk. The account then works in memory but boots DEAD on the next restart
-      // (a just-re-authed token rejected as invalid_grant). A later refresh does NOT
-      // heal disk (persistTokenRefresh's generation guard skips a disk token that
-      // != _refreshedFrom), so disk must be made correct right here.
-      const amAcct = this.am.accounts.find(account =>
-        sameAccountIdentity(account, entry) || (account.name === name && !knownDifferentOrg(account, entry))
-      );
+      // Revive the account in memory even if the disk write fails.
+      const amAcct = this._runningAccount(previous);
       if (amAcct) {
         amAcct.credential = creds.accessToken;
         amAcct.refreshToken = creds.refreshToken;
@@ -2356,13 +2650,13 @@ export class TUI {
         if (amAcct.status === 'error') amAcct.status = 'active';
       }
       try {
-        await this.saveConfig(this.config);
+        await this.saveConfig(this.config, { before: previous, after: entry,
+          fields: ['source', 'accountUuid', 'organizationUuid', 'accessToken', 'refreshToken', 'expiresAt'] });
       } catch (error) {
         // Persist failed (e.g. disk full). The browser re-auth genuinely SUCCEEDED,
         // so KEEP the AccountManager on the fresh tokens — reverting it to the dead
         // token would brick a working in-memory account. Roll back only the
-        // config.accounts mirror and surface the error; disk self-heals on the next
-        // saveConfig (the AM-derived writer re-writes the fresh token).
+        // config.accounts mirror and surface the error.
         this.config.accounts[idx] = previous;
         throw error;
       }
@@ -2378,14 +2672,16 @@ export class TUI {
     } else {
       this.config.accounts.push(entry);
       try {
-        await this.saveConfig(this.config);
+        const saved = await this.saveConfig(this.config, { after: entry });
+        if (saved?.name) entry.name = saved.name;
       } catch (error) {
-        this.config.accounts.pop();
+        const failed = this.config.accounts.indexOf(entry);
+        if (failed >= 0) this.config.accounts.splice(failed, 1);
         throw error;
       }
       this.am.addAccount(entry);
-      this._addLog(`${verb} account "${name}"`);
-      return { updated: false, name };
+      this._addLog(`${verb} account "${entry.name}"`);
+      return { updated: false, name: entry.name };
     }
   }
 
@@ -2424,11 +2720,12 @@ export class TUI {
   }
 
   _runningAccount(entry) {
-    return this.am.accounts.find(a => a.name === entry.name);
+    const local = this.am.accounts.filter(account => !account.remote);
+    return local[findClaudeOAuthLoginIndex(local, entry)];
   }
 
   _oauthAccounts() {
-    return this.config.accounts.filter(a => a.type === 'oauth');
+    return this.config.accounts.filter(isClaudeOAuthAccount);
   }
 
   // Find an already-configured OAuth account matching a fresh browser-login profile —
@@ -2477,13 +2774,14 @@ export class TUI {
     const entry = { name, type: 'apikey', apiKey: key };
     this.config.accounts.push(entry);
     try {
-      await this.saveConfig(this.config);
+      const saved = await this.saveConfig(this.config, { after: entry });
+      if (saved?.name) entry.name = saved.name;
     } catch (error) {
       this.config.accounts.pop();
       throw error;
     }
     this.am.addAccount(entry);
-    this._addLog(`Added API key account "${name}"`);
+    this._addLog(`Added API key account "${entry.name}"`);
   }
 
   async _setAutomaticRouting() {
@@ -2526,11 +2824,15 @@ export class TUI {
 
   _configAccountIndex(account) {
     if (!account) return -1;
-    if (account.accountUuid) {
-      const byUuid = this.config.accounts.findIndex(candidate => sameAccountIdentity(candidate, account));
-      if (byUuid >= 0) return byUuid;
-    }
-    return this.config.accounts.findIndex(candidate => candidate.name === account.name);
+    const provider = configuredAccountProvider(account);
+    const local = this.config.accounts.filter(candidate => candidate.type === account.type
+      && configuredAccountProvider(candidate) === provider);
+    const match = local[findAccountConfigIndex(local, account)];
+    if (match) return this.config.accounts.indexOf(match);
+    // Older Claude config rows can hold settings under just the account name.
+    if (account.remote || provider !== 'anthropic') return -1;
+    return this.config.accounts.findIndex(candidate => candidate.name === account.name
+      && candidate.type == null && candidate.provider == null);
   }
 
   /** Where does this account live in config — `accounts` or `providers`?
@@ -2544,7 +2846,7 @@ export class TUI {
     if (accIdx >= 0) return { array: 'accounts', index: accIdx };
     const provs = this.config.providers;
     if (Array.isArray(provs)) {
-      const pIdx = provs.findIndex(p => p.name === account.name);
+      const pIdx = provs.findIndex(p => p.name === account.name && (!account.provider || p.provider === account.provider));
       if (pIdx >= 0) return { array: 'providers', index: pIdx };
     }
     return null;
@@ -2585,7 +2887,8 @@ export class TUI {
         const applied = applyProviderEnabledToConfig(this.config, account.name, enabled);
         if (applied.changed) {
           try {
-            await this.saveConfig(this.config);
+            const entry = this.config.providers.find(provider => provider.name === account.name);
+            await this.saveConfig(this.config, { collection: 'providers', before: entry, after: entry, fields: ['enabled'] });
           } catch (error) {
             applyProviderEnabledToConfig(this.config, account.name, applied.previous);
             throw error;
@@ -2599,17 +2902,18 @@ export class TUI {
       this._addLog(`Cannot ${enabled ? 'enable' : 'disable'} "${account.name}" here (not in config)`);
       return;
     }
-    const previous = this.config.accounts[configIndex].enabled;
-    this.config.accounts[configIndex].enabled = enabled;
+    const entry = this.config.accounts[configIndex];
+    const previous = entry.enabled;
+    entry.enabled = enabled;
     const previousRouting = this.config.routing;
     const resetsRouting = !enabled && this.config.routing?.preferredAccount === account.name;
     if (resetsRouting) {
       this.config.routing = { mode: 'automatic', preferredAccount: null };
     }
     try {
-      await this.saveConfig(this.config);
+      await this.saveConfig(this.config, { before: entry, after: entry, fields: ['enabled'] });
     } catch (error) {
-      this.config.accounts[configIndex].enabled = previous;
+      entry.enabled = previous;
       this.config.routing = previousRouting;
       throw error;
     }
@@ -2652,8 +2956,9 @@ export class TUI {
     if (this.config.routing?.preferredAccount === name) {
       this.config.routing = { mode: 'automatic', preferredAccount: null };
     }
+    let removedOnDisk;
     try {
-      await this.saveConfig(this.config);
+      removedOnDisk = await this.saveConfig(this.config, { collection: configArray, before: removedConfig });
     } catch (error) {
       this.config[configArray].splice(configIndex, 0, removedConfig);
       this.config.routing = previousRouting;
@@ -2664,7 +2969,9 @@ export class TUI {
       this.config[configArray].splice(configIndex, 0, removedConfig);
       this.config.routing = previousRouting;
       this.am.setAccountEnabled(idx, wasEnabled);
-      await this.saveConfig(this.config);
+      if (removedOnDisk !== null) {
+        await this.saveConfig(this.config, { collection: configArray, after: removedOnDisk || removedConfig });
+      }
       throw new Error(`Account "${name}" became active before deletion completed`);
     }
     if (this.selIdx >= this.am.accounts.length) this.selIdx = Math.max(0, this.am.accounts.length - 1);
@@ -2716,6 +3023,11 @@ export class TUI {
 
     if (W < 40 || H < 8) {
       this._writeScreen(`${ESC}H${ESC}2JTerminal too small (need 40x8+)\r\n`);
+      return;
+    }
+
+    if (this.mode === 'analytics') {
+      this._writeScreen(this._renderAnalyticsPage(W, H), W, H);
       return;
     }
 
@@ -2822,8 +3134,13 @@ export class TUI {
       if (provReq > 0) xpText += `  ${dim('·')}  ${yellow(`providers: ${provReq} req/15m`)}`;
     }
     lines.push(this._routingLine(routing, xpText));
-    const effLine = this._efficiencyLine(W);
-    if (effLine != null) lines.push(effLine);
+    const efficiencyNow = Date.now();
+    const cacheLine = this._cacheLine(W, efficiencyNow);
+    if (cacheLine != null) lines.push(cacheLine);
+    const movesLine = this._movesLine(W, efficiencyNow);
+    if (movesLine != null) lines.push(movesLine);
+    const capacityLine = this._capacityLine(W, efficiencyNow);
+    if (capacityLine != null) lines.push(capacityLine);
     lines.push(...this._cloudLinkLines(W));
     const queuedCount = this.am.queueState?.waiting?.length || 0;
     // Throttle and WAITING are different things and used to share one line labelled
@@ -2873,6 +3190,15 @@ export class TUI {
       this._writeScreen(lines, W, H);
       return;
     }
+    if (this.mode === 'codexResets') {
+      const maxRows = H - lines.length - 2;
+      lines.push(...this._renderCodexResets(maxRows).slice(0, Math.max(0, maxRows)));
+      while (lines.length < H - 2) lines.push('');
+      lines.push(' ' + dim('─'.repeat(W - 2)));
+      lines.push(this._renderFooter());
+      this._writeScreen(lines, W, H);
+      return;
+    }
 
     // ── Accounts
     if (this.am.accounts.length === 0) {
@@ -2902,13 +3228,17 @@ export class TUI {
       // routing/index-keyed actions are unaffected). Selection navigation shares the
       // SAME order via _selectableIndexes → _displayOrder.
       let hidden = 0;
+      const showSelectedCodex = this.mode === 'select'
+        && (this.selAction === 'codexLogin' || this.selAction === 'codexResets');
       for (const i of this._displayOrder()) {
         // Same key also hides local copies guarded by the duplicate guard — they are
         // effectively off (owner 2026-10-29: "should it hide the local ones that are
         // in the cloud... they're effectively disabled as well"). No separate key.
         // One predicate shared with the Capacity page so the two row orders cannot drift.
-        if (this.am.hiddenOnMainScreen(this.am.accounts[i], this.hideDisabled)) { hidden++; continue; }
-        lines.push(this._renderAcct(i, bw, showBoth, showFable, showSession));
+        const account = this.am.accounts[i];
+        const hiddenByChoice = this.hideDisabled && !(showSelectedCodex && account.provider === 'codex');
+        if (this.am.hiddenOnMainScreen(account, hiddenByChoice)) { hidden++; continue; }
+        lines.push(this._renderAcct(i, bw, showBoth, showFable, showSession, W));
       }
       if (hidden > 0) {
         lines.push(` ${dim(`… ${hidden} disabled account${hidden === 1 ? '' : 's'} hidden — press h to show`)}`);
@@ -2931,7 +3261,7 @@ export class TUI {
     const acTag = ac > 0
       ? `  ${cyan(ac + ' in-flight')}${sessions ? dim(` · ${sessions} session${sessions === 1 ? '' : 's'}`) : ''}`
       : '';
-    const aHdr = ` Activity${acTag} `;
+    const aHdr = ` Activity${acTag}   ${bold('v')} Analytics `;
     lines.push(aHdr + dim('─'.repeat(Math.max(1, W - vw(aHdr)))));
 
     // Active requests
@@ -2959,9 +3289,11 @@ export class TUI {
 
     // Completed log
     // 2 = separator + footer; confirm adds its detail line; updates adds its detail block.
-    const footerH = this.mode === 'confirm' ? 3
+    const codexAccountActions = this.mode === 'accounts' && this.am.accounts.some(a => a.provider === 'codex');
+    const routingDetail = this.mode === 'routing' ? this._renderRoutingDetail(W, efficiencyNow) : null;
+    const footerH = this.mode === 'confirm' || codexAccountActions ? 3
       : this.mode === 'updates' ? 2 + this._renderUpdatesDetail().length
-      : this.mode === 'routing' ? 2 + this._renderRoutingDetail().length
+      : routingDetail ? 2 + routingDetail.length
       : 2;
     const space = Math.max(0, H - lines.length - footerH);
     for (let i = 0; i < space && i < this.log.length; i++) {
@@ -2983,11 +3315,15 @@ export class TUI {
     // ── Footer
     lines.push(' ' + dim('─'.repeat(W - 2)));
     if (this.mode === 'confirm') lines.push(` ${this.confirmDetail}`);
+    if (codexAccountActions) {
+      const resets = this.codexResetDetails && this.am.accounts.some(a => a.provider === 'codex' && !a.remote);
+      lines.push(` ${bold('c')} Reconnect ChatGPT${resets ? `  ${bold('r')} Codex resets` : ''}`);
+    }
     // Updates DETAIL — without this, pressing 'u' changed only the one-line footer at the
     // very bottom of a busy screen, which reads as "nothing happened" (reported twice).
     // Every other mode draws something visible; this one must too.
     if (this.mode === 'updates') lines.push(...this._renderUpdatesDetail());
-    if (this.mode === 'routing') lines.push(...this._renderRoutingDetail());
+    if (routingDetail) lines.push(...routingDetail);
     lines.push(this._renderFooter());
 
     this._writeScreen(lines, W, H);
@@ -3019,12 +3355,16 @@ export class TUI {
       return;   // frame owed: written once, on 'drain'
     }
     this._forceNext = false;
+    // A queued frame can sit below Node's writable high-water mark, so
+    // 'drain' will not fire. Keep one outstanding frame and let the periodic
+    // renderer retry once the terminal accepts it.
+    if (this._nb && process.stdout.writableLength > 0) return;
     this._lastFrame = buf;
     this._lastFullWriteAt = Date.now();
     process.stdout.write(buf);
   }
 
-  _renderAcct(idx, bw, showBoth, showFable = showBoth, showSession = true) {
+  _renderAcct(idx, bw, showBoth, showFable = showBoth, showSession = true, width = Infinity) {
     let a = this.am.accounts[idx];
     // A row benched by the duplicate guard renders the CLOUD's live copy (status,
     // bars, in-flight, request counts) — never the stale local snapshot. Identity
@@ -3051,7 +3391,7 @@ export class TUI {
       }
       a._twinResetsOverlay = resetsOverlay;   // remember for the next frame's fallback
       a = Object.assign(Object.create(Object.getPrototypeOf(a)), a, {
-        quota: { ...a.quota, ...(r.quota || {}) },
+        quota: r.quota || {},  // all quota fields must come from the same owner
         inFlight: r.inFlight ?? 0,
         completedRequests: r.completedRequests ?? a.completedRequests,
         refreshDead: Boolean(r.refreshDead),
@@ -3060,6 +3400,8 @@ export class TUI {
         resetCards: resetsOverlay.resetCards,
         capLift: resetsOverlay.capLift,
       });
+    } else if (a?.poolBenchedBy) {
+      a = { ...a, quota: {} }; // no cloud twin sample to display
     }
 
     // Highlight the ACTIVE account(s) — drives BOTH the ► marker and the green
@@ -3081,11 +3423,14 @@ export class TUI {
     // Name (bold if selected)
     // A cloud row is named exactly like the account (the Where column says Cloud);
     // its internal name carries a suffix only to stay unique next to a local copy.
-    const rawName = (a.remote ? a.remote.remoteName : a.name).slice(0, NAME_W).padEnd(NAME_W);
+    const nameW = nameWidth(width);
+    const rawName = (a.remote ? a.remote.remoteName : a.name).slice(0, nameW).padEnd(nameW);
     // A disabled account reads as "off" — dim the whole name. Applied as a SINGLE SGR
     // (never dim(bold(...)) — bold()'s trailing RESET would cancel the dim mid-string),
     // so a disabled row is never also bold-selected.
-    const name = a.enabled === false ? dim(rawName) : (isSel ? bold(rawName) : rawName);
+    const label = a.enabled === false ? dim(rawName) : (isSel ? bold(rawName) : rawName);
+    const cache = this._accountMetrics(this.am.accounts[idx])?.windows['3h'];
+    const name = label + ' ' + lpadVis(cachePercent(cache), CACHE_W);
 
     // Provider column — the real vendor (Anthropic / z.ai / Moonshot), padded to
     // PROVIDER_W so "Anthropic" (9 chars) never overflows and shifts the row (incl.
@@ -3099,7 +3444,7 @@ export class TUI {
     // account. Don't mislabel healthy accounts as per-account "paused": show
     // the one running the recovery probe as "probing" and the rest "waiting"
     // (the pool-wide throttle banner above conveys the cause).
-    const upstreamBlocking = a.type !== 'provider' && this.am._isUpstreamThrottleBlocking?.();
+    const upstreamBlocking = a.type !== 'provider' && a.provider !== 'codex' && this.am._isUpstreamThrottleBlocking?.();
     // A mirror row whose link is down/stale is benched by syncRemoteMirrors with
     // enabled=false — show it as cloud-unreachable, never as "disabled" (which reads
     // as "I switched this off"). _cloud/_cloudOk were never set; key on a.remote.
@@ -3208,7 +3553,9 @@ export class TUI {
     // (expiresAt==null || expiresAt>now) — a frozen `expired` flag never keeps a
     // dead reset on screen (pre-mortem #18).
     let resetsCell;
-    {
+    if (a.provider === 'codex') {
+      resetsCell = codexResetCells(a);
+    } else {
       const now = Date.now();
       let general = 0;       // resetsLeft of general-weekly grants + live cards
       let scoped = 0;        // resetsLeft of model-scoped grants (tagged F)
@@ -3305,7 +3652,7 @@ export class TUI {
     const q = a.quota;
     let r1 = null, r2 = null, l1 = 'Ses', l2 = 'Wk ', t1 = null, t2 = null;
 
-    if (q.unified5h != null || q.unified7d != null) {
+    if (a.provider === 'codex' || q.unified5h != null || q.unified7d != null) {
       r1 = q.unified5h;
       r2 = q.unified7d;
       t1 = q.unified5hReset;
@@ -3324,15 +3671,29 @@ export class TUI {
     const bars = [];
     // The Fable bar comes first, before the session and weekly bars, on every row
     // type, so each bar starts at the same offset on OAuth, API-key and provider rows.
-    if (showFable) bars.push(`Fbl ${scopedWeeklyBar(q, 'fable', bw)}`);
-    if (showSession) bars.push(`${l1} ${bar(r1, bw, t1)}`);
-    if (showBoth) {
-      // "no weekly cap on this plan" is a DIFFERENT state from "not read yet", and
-      // both render as an empty bar. Say which, so a healthy uncapped account
-      // (privacy@gomokka.com, measured 2026-08-06) doesn't read as broken.
-      bars.push((r2 == null && q.weeklyAbsent)
-        ? `${l2} ${emptyBar('none', bw)}`
-        : `${l2} ${bar(r2, bw, t2)}`);
+    const barCount = Number(showFable) + Number(showSession) + Number(showBoth);
+    const barsFit = width >= barStart(width) + barCount * BAR_MIN_W + (barCount - 1) * BAR_GAP;
+    if (a.provider === 'codex' && !barsFit) {
+      // With the fixed account columns, an 80-column terminal only has five
+      // cells for the reading. Put the percentage before an optional long label.
+      const used = r2 ?? r1;
+      if (used != null) {
+        const pct = `${Math.round(used * 100)}%`;
+        const label = r2 != null ? 'Wk' : '5h';
+        const space = width - (barStart(width) - 4);
+        bars.push(space >= pct.length + label.length ? label + pct : pct);
+      } else bars.push(dim('—'));
+    } else {
+      if (showFable) bars.push(a.provider === 'codex' ? ' '.repeat(4 + bw) : `Fbl ${scopedWeeklyBar(q, 'fable', bw)}`);
+      if (showSession) bars.push(`${l1} ${bar(r1, bw, t1)}`);
+      if (showBoth) {
+        // "no weekly cap on this plan" is a DIFFERENT state from "not read yet", and
+        // both render as an empty bar. Say which, so a healthy uncapped account
+        // (privacy@gomokka.com, measured 2026-08-06) doesn't read as broken.
+        bars.push((r2 == null && q.weeklyAbsent)
+          ? `${l2} ${emptyBar('none', bw)}`
+          : `${l2} ${bar(r2, bw, t2)}`);
+      }
     }
     let line = ` ${sel}${cur} ${name} ${whereCell(a)} ${type} ${status} ${resetsCell} ${bars.join('  ')}`;
     const weekly = weeklyPolicyText(this.am, a);
@@ -3384,7 +3745,17 @@ export class TUI {
     // Only annotate probe-staleness for LIVE accounts, where a failing probe
     // (e.g. a 429) is a real, actionable signal.
     if (a?.refreshDead || a?.subscriptionGone || a?.enabled === false) return '';
-    if (!this.am._quotaProbeStale?.(a)) return '';   // probe fresh (or off) → nothing to flag; interval>0 after this
+    const q = a.quota || {};
+    const remote = Boolean(a.remote || a.poolBenchedBy);
+    const now = Date.now();
+    const weeklyWall = a.type === 'oauth' && a.provider !== 'codex' && q.unified7d >= 1
+      && (!q.unified7dReset || q.unified7dReset > now);
+    if (a.poolBenchedBy && !Object.keys(q).length) return `  ${dim('cloud quota unavailable')}`;
+    const interval = remote ? q.probeIntervalMs : this.am.quotaProbeIntervalMs;
+    const hasPlan = remote ? interval !== 0 : interval > 0;
+    const staleAfter = Math.max(3 * (interval || 0), 180_000);
+    const ageStale = remote ? q.lastProbeOkAt && now - q.lastProbeOkAt > staleAfter : this.am._quotaProbeStale?.(a);
+    if (!ageStale && !(hasPlan && (weeklyWall || q.probeRetryAt > now))) return '';
     // The background probe IS stale — but only flag it if something DISPLAYED is
     // actually stale. An OAuth account's Ses/Wk bars come from unified5h/7d, which
     // response headers refresh on every served request (updateQuota → lastHeaderQuotaAt);
@@ -3395,15 +3766,13 @@ export class TUI {
     // shows (at or above the reserve floor) or, for Fable, whenever the Fbl bar is on
     // screen: the bar draws the reading at any level, so a stale low Fbl value must
     // carry the age marker too.
-    const q = a.quota || {};
     const reserveFloor = this.am.scheduler?.weeklyReserveThreshold ?? 0.85; // mirrors _renderAcct's scoped-tag gate
     const hasDisplayedScopedCap = Object.entries(q.scopedWeekly || {}).some(([family, e]) =>
       e && e.isActive !== false && e.utilization != null
       && (e.utilization >= reserveFloor || (showFable && family === 'fable')));
     if (a.type !== 'provider' && !hasDisplayedScopedCap) {
-      const interval = this.am.quotaProbeIntervalMs; // > 0 here (else _quotaProbeStale returned false)
-      const headerFresh = q.lastHeaderQuotaAt && (Date.now() - q.lastHeaderQuotaAt) <= Math.max(3 * interval, 180_000);
-      if (headerFresh) return '';
+      const headerFresh = q.lastHeaderQuotaAt && now - q.lastHeaderQuotaAt <= staleAfter;
+      if (headerFresh && !weeklyWall && !(q.probeRetryAt > now)) return '';
     }
     // SAY WHAT HAPPENS NEXT (owner, 2026-08-27): "stale" / "stale·probe throttled"
     // named an internal mechanism and left the user with nothing to do. Nothing IS
@@ -3412,28 +3781,29 @@ export class TUI {
     // the numbers are AND when they refresh, in that order.
     const age = q.lastProbeOkAt ? formatAge(Date.now() - q.lastProbeOkAt) : null;
     const ageText = age ? `quota ${age} old` : 'quota not read yet';
-    const next = this._probeNextText();
-    const throttled = q.lastProbeErrorStatus === 429;
-    // Throttled is the ONE case worth colouring: it is why the refresh is late, and
-    // it self-clears. Everything else is a plain dim statement of fact.
-    const body = throttled
-      ? `${ageText} · rate-limited, retrying ${next}`
-      : `${ageText} · refreshing ${next}`;
+    const throttled = q.probeRetryAt > now || (q.lastProbeErrorStatus === 429
+      && (q.lastProbeErrorAt ? q.lastProbeErrorAt >= (q.lastProbeOkAt || 0) : !remote));
+    const nextAt = Math.max(q.probeRetryAt || 0, q.probeNextCheckAt || 0);
+    let action;
+    if (q.probeChecking && !(q.probeRetryAt > now)) action = remote ? 'cloud reported a check in progress' : 'refreshing now';
+    else if (q.probeRecheckRequested) action = 'check queued';
+    else if (nextAt) action = nextAt > now ? `next check due in ${formatAge(nextAt - now)}` : 'check due';
+    else if (remote) action = interval === 0 ? 'cloud checks off' : 'cloud check time unavailable';
+    else action = `${throttled ? 'retrying' : 'refreshing'} ${this._probeNextText()}`;
+    const body = `${ageText} · ${throttled ? 'rate-limited, ' : ''}${action}`;
     return `  ${throttled ? yellow(body) : dim(body)}`;
   }
 
-  /** "now" while a sweep is in flight, else "in 45s" from the prober's next-tick
-   *  stamp. Falls back to the configured interval when no sweep has completed yet
-   *  (fresh boot), and to a bare "shortly" when the probe is manual/off. */
+  /** Legacy local rows without individual timing can only name their next sweep. */
   _probeNextText() {
-    if (this.am.quotaProbeSweeping) return 'now';
+    if (this.am.quotaProbeSweeping) return 'on this or the next sweep';
     const at = this.am.quotaProbeNextSweepAt;
     if (at) {
       const ms = at - Date.now();
-      return ms > 0 ? `in ${formatAge(ms)}` : 'now';
+      return ms > 0 ? `in ${formatAge(ms)}` : 'on the next sweep';
     }
     const interval = this.am.quotaProbeIntervalMs;
-    return interval > 0 ? `every ${formatAge(interval)}` : 'shortly';
+    return interval > 0 ? 'on the next sweep' : 'shortly';
   }
 
   _renderProviderAcct(sel, cur, name, type, status, a, bw = 11, showBoth = true, showFable = showBoth, showSession = true) {
@@ -3616,8 +3986,273 @@ export class TUI {
     return out;
   }
 
+  // Ten terminal frames per second need only one refresh per account per second.
+  _accountMetrics(account, now = Date.now()) {
+    const cached = this.analyticsMetrics.get(account);
+    if (cached && now - cached.at < 1000) return cached.metrics;
+    const metrics = this.am.accountCacheWindows?.(account, now);
+    this.analyticsMetrics.set(account, { at: now, metrics });
+    return metrics;
+  }
+
+  _openAnalytics() {
+    this.analytics = { back: this.mode, providers: false, selected: 0, detail: false, scroll: 0 };
+    this.mode = 'analytics';
+  }
+
+  _analyticsRows(now = Date.now()) {
+    const state = this.analytics;
+    if (state.rows && now - state.rows.at < 1000 && state.rows.providers === state.providers) return state.rows.values;
+    let values;
+    if (state.providers) {
+      values = Object.entries(this.am.providerCacheWindows?.(now) || {}).map(([provider, metrics]) => ({
+        name: analyticsProvider(provider), metrics,
+      }));
+    } else {
+      // Disabled accounts can still have usage in the requested history.
+      values = this.am.capacityRows(this._displayOrder()).map(row => {
+        const account = this.am.accounts[row.index];
+        return {
+          name: row.displayName,
+          provider: providerLabel(account),
+          where: row.where,
+          account,
+          localAccount: account.remote && !row.unresolved
+            ? row.group.map(index => this.am.accounts[index]).find(member => !member.remote) : null,
+          metrics: this._accountMetrics(account, now),
+        };
+      });
+    }
+    state.rows = { values, at: now, providers: state.providers };
+    return values;
+  }
+
+  _keyAnalytics(k) {
+    const state = this.analytics;
+    if (state.routing) {
+      if (k === 'esc' || k === 'q' || k === 'r') { state.routing = false; state.scroll = 0; }
+      else if (k === 't') { state.period = ({ '1h': '24h', '24h': '7d', '7d': '1h' })[state.period]; state.scroll = 0; }
+      else if (k === 'w') { state.worker = (state.worker + 1) % routingSources(this.am, Date.now()).length; state.scroll = 0; }
+      else if (k === 'up' || k === 'k') state.scroll = Math.max(0, state.scroll - 1);
+      else if (k === 'down' || k === 'j') state.scroll++;
+      return;
+    }
+    if (k === 'r' && !state.detail) {
+      Object.assign(state, { routing: true, period: '24h', worker: 0, scroll: 0 });
+      return;
+    }
+    if (k === 'esc' || k === 'q') {
+      if (state.detail) { state.detail = false; state.scroll = 0; }
+      else this.mode = state.back;
+    } else if (state.detail) {
+      if (k === 'down' || k === 'j') state.scroll++;
+      if (k === 'up' || k === 'k') state.scroll = Math.max(0, state.scroll - 1);
+    } else if (k === 'p') {
+      state.providers = !state.providers;
+      state.selected = 0;
+    } else if (k === 'enter') {
+      const row = this._analyticsRows()[state.selected];
+      state.detail = row?.account || row?.name || false;
+      state.scroll = 0;
+    } else if (k === 'up' || k === 'k') {
+      state.selected = Math.max(0, state.selected - 1);
+    } else if (k === 'down' || k === 'j') {
+      state.selected = Math.min(Math.max(0, this._analyticsRows().length - 1), state.selected + 1);
+    }
+  }
+
+  _renderAnalyticsPage(W, H) {
+    const state = this.analytics;
+    if (state.routing) return this._renderRoutingPage(W, H);
+    const rows = this._analyticsRows();
+    state.selected = Math.max(0, Math.min(state.selected, rows.length - 1));
+    const selected = state.detail && rows.find(row => (row.account || row.name) === state.detail);
+    const lines = [bold(' Activity analytics · ' + (state.providers ? 'Providers' : 'Accounts'))];
+    let footer;
+    if (state.detail && selected) {
+      const details = this._analyticsDetail(selected, W);
+      const available = H - lines.length - 1;
+      state.scroll = Math.max(0, Math.min(state.scroll, details.length - available));
+      lines.push(...details.slice(state.scroll, state.scroll + available));
+      footer = details.length > available ? ' ↑↓ Scroll   Esc Back' : ' Esc Back';
+    } else {
+      state.detail = false;
+      lines.push(dim(' Cache hit % of observed input tokens'));
+      const numericWidth = W >= 58 ? 7 : 5;
+      const providerWidth = !state.providers && W >= 65 ? PROVIDER_W + 2 : 0;
+      const nameW = Math.min(36, W - 3 - providerWidth - 4 * numericWidth);
+      const lead = (name, provider) => truncate(name, nameW)
+        + (providerWidth ? '  ' + truncate(provider || '', providerWidth - 2) : '');
+      lines.push(dimUnderline('   ' + lead(state.providers ? 'Provider' : 'Account', 'Provider')
+        + ['1h', '24h', '7d', 'All'].map(x => x.padStart(numericWidth)).join('')));
+      const visible = Math.max(1, H - lines.length - 3);
+      const top = Math.max(0, state.selected - visible + 1);
+      for (const [offset, row] of rows.slice(top, top + visible).entries()) {
+        const cursor = top + offset === state.selected ? cyan(' › ') : '   ';
+        lines.push(cursor + lead(row.name, row.provider)
+          + ANALYTICS_PERIODS.map(key => cachePercent(row.metrics?.windows[key]).padStart(numericWidth)).join(''));
+      }
+      if (!rows.length) lines.push(dim(' No usage data available.'));
+      lines.push(dim(' All = since tracking. * = incomplete or estimated.'));
+      if (rows.length > visible) lines.push(dim(` ${state.selected + 1} of ${rows.length}`));
+      footer = ` ↑↓ Select  Enter Detail  p ${state.providers ? 'Accounts' : 'Providers'}  Esc Back`;
+      footer = ' r Routing ' + footer;
+      if (W < footer.length) footer = ' r Routing  ↑↓  Enter  p Group  Esc Back';
+    }
+    while (lines.length < H - 1) lines.push('');
+    lines.push(footer);
+    return lines;
+  }
+
+  _renderRoutingPage(W, H) {
+    const state = this.analytics;
+    const sources = routingSources(this.am, Date.now());
+    const source = sources[state.worker] || sources[0];
+    const report = source.report;
+    const m = report?.service?.[state.period];
+    const lines = [];
+    const number = n => Number.isFinite(n) ? n.toLocaleString('en-US') : '—';
+    const share = (n, d = 1) => Number.isFinite(n) && d > 0 ? (100 * n / d).toFixed(1) + '%' : '—';
+    const time = n => !Number.isFinite(n) ? '—' : n < 1000 ? n + 'ms' : (n / 1000).toFixed(1) + 's';
+    const safe = value => String(value ?? '').replace(/[\u0000-\u001f\u007f-\u009f]/g, '');
+    const date = n => Number.isFinite(n) && n > 0 && n < 8.64e15 ? new Date(n).toISOString().slice(0, 16).replace('T', ' ') : '—';
+    if (!m) lines.push(dim(' Routing telemetry unavailable from this worker.'));
+    else {
+      const r = report.recent;
+      const le = (n, d) => d > 0 && Number.isFinite(n) ? '≤' + time(n) : '—';
+      if (r) {
+        const names = { ok: 'Keeping up', tight: 'Getting tight', short: 'Short of accounts', quiet: 'Little traffic' };
+        lines.push(bold(' Headroom now  ' + (names[r.state] || '—')) + dim('  last ' + headroomSpan(r).replace('m', ' min')
+          + (r.state === 'quiet' ? ' · ' + number(r.requests) + ' of ' + CAPACITY_BANDS.minRequests + ' requests needed' : '')));
+        lines.push(' Waited ' + number(r.queuedRequests) + ' of ' + number(r.requests) + ' requests (' + share(r.queuedRequests, r.requests)
+          + ')   Longest wait ' + le(r.longestWaitMs, r.requests) + '   p95 ' + le(r.waitP95Ms, r.requests));
+        lines.push(' Waiting now ' + number(r.pending) + (r.pending ? '   Oldest ' + time(r.oldestWaitMs) : '')
+          + '   Refused ' + number(r.capacityDenied) + '   Refused after waiting ' + number(r.refusedAfterWait));
+        lines.push(dim(' Requests, not sessions. Wait = held by the router, not model speed.'));
+        lines.push('');
+      }
+      lines.push(bold(' Timely completions  ' + share(m.timelyCompleted, m.requests))
+        + '  ' + number(m.timelyCompleted) + ' / ' + number(m.requests));
+      lines.push(dim(' Completed successfully with ≤' + time(m.waitTargetMs) + ' router wait, per finalized request.'));
+      lines.push(' Arrivals ' + number(m.arrivals) + '   In progress ' + number(m.active)
+        + '   Failed ' + number(m.failed) + '   Cancelled ' + number(m.cancelled) + '   Incomplete ' + number(m.incomplete));
+      lines.push(' Queue wait  p90 ≤' + time(m.waitP90Ms) + '   p95 ≤' + time(m.waitP95Ms)
+        + '   Queued ' + number(m.queuedRequests));
+      if (m.queuedRequests > 0) lines.push(' Among queued requests  p95 ≤' + time(m.queuedWaitP95Ms));
+      lines.push(' Serving ' + number(m.serving) + '   Peak requests ' + number(m.peakServing)
+        + '   Peak identified sessions ' + number(m.peakSessions));
+      lines.push(' Capacity denials ' + number(m.capacityDenied) + '   Input served from cache ' + share(m.cachedInputTokens, m.inputTokens));
+      if (m.capacityDenied > 0) {
+        lines.push('   Weekly ' + number(m.weeklyDenied) + '   Session ' + number(m.sessionDenied)
+          + '   Concurrency ' + number(m.concurrencyDenied) + '   Other ' + number(m.unclassifiedDenied));
+      }
+      lines.push(dim(' Observed hours  ' + date(m.from) + ' to ' + date(m.to) + ' UTC'));
+      lines.push(dim(' History · ' + (m.completeCoverage ? 'continuous coverage' : 'partial coverage') + ' · since ' + date(m.coverageSince) + ' UTC'));
+      if (report.placement) {
+        const p = report.placement;
+        lines.push(' New-chat comparison since boot  ' + number(p.disagreed) + ' differed / ' + number(p.comparable) + ' comparable');
+      }
+      if (Array.isArray(m.accounts) && m.accounts.length) {
+        lines.push('', bold(' Finalized requests by account'), dim(' Includes forwarded requests handled here.'));
+        for (const a of m.accounts) {
+          lines.push(' ' + safe(a.name) + '  ' + number(a.timelyCompleted) + '/' + number(a.requests)
+            + ' timely  ·  p95 ≤' + time(a.waitP95Ms) + '  ·  peak ' + number(a.peakServing));
+          if (a.concurrencyDenied > 0) lines.push(dim('   Concurrency refusals ' + number(a.concurrencyDenied)));
+        }
+      }
+      lines.push('', bold(' Unused quota at reset · by account'));
+      const meaning = { 'eligible-demand-served-elsewhere': 'eligible work served elsewhere', 'no-observed-demand': 'no work observed here',
+        'fully-used': 'fully used', 'unattributed': 'cause undetermined', 'unknown': 'insufficient evidence' };
+      const missing = { 'stale-reading': 'last reading too old', 'replaced-before-reset': 'window changed early',
+        'conflicting-reset': 'conflicting reset times', 'disabled': 'account disabled', 'refill': 'quota refilled' };
+      for (const row of Array.isArray(report.quotas) ? report.quotas : []) {
+        lines.push(' ' + safe(row.name) + '  ·  ' + (row.window === 'ses' ? '5h only' : row.window === 'wk' ? 'weekly' : 'window unknown'));
+        const cycles = Array.isArray(row.cycles) ? row.cycles : [];
+        if (!cycles.length) lines.push(dim('   Awaiting a measured reset.'));
+        for (const c of cycles) {
+          const detail = c.unusedFraction == null ? (missing[c.reason] || 'insufficient evidence') : (meaning[c.attribution] || 'cause undetermined');
+          lines.push('   ' + date(c.resetAt) + ' UTC  ' + share(c.unusedFraction) + '  ' + detail
+            + (c.alternativeTurns > 0 ? ' (' + number(c.alternativeTurns) + ')' : ''));
+        }
+      }
+      lines.push(dim(' Unused is estimated from peak usage and a fresh reading before reset.'));
+      if (Array.isArray(report.daily) && report.daily.length) {
+        lines.push('', bold(' Timely completions by UTC day'));
+        for (const d of report.daily) {
+          lines.push(' ' + date(d.day).slice(0, 10) + '   ' + number(d.timelyCompleted) + '/' + number(d.requests)
+            + '   ' + share(d.timelyCompleted, d.requests) + '   denials ' + number(d.capacityDenied));
+        }
+      }
+      if (report.recent) {
+        const B = CAPACITY_BANDS, pct = n => Math.round(n * 100) + '%';
+        lines.push('', bold(' How headroom is judged'));
+        lines.push(dim(' Tight: ' + pct(B.tightWaitedShare) + ' or more of requests waited over ' + time(B.notableWaitMs) + ', any refusal, a request held '
+          + time(B.tightOldestMs) + ' or more, or the slowest 5% of waited requests over ' + time(B.tightQueuedP95Ms) + '.'));
+        lines.push(dim(' Short: ' + pct(B.shortWaitedShare) + ' or more waited over ' + time(B.notableWaitMs) + ', ' + pct(B.shortDeniedShare) + ' or more refused, or a request held '
+          + time(B.shortOldestMs) + ' or more.'));
+        lines.push(dim(' Shares and the slowest-5% rule need ' + B.minRequests + ' requests and ' + B.minWaited
+          + ' waits over ' + time(B.notableWaitMs) + '; a refusal or a long hold counts at any volume.'));
+        lines.push(dim(' Provisional. Measured healthy load: about 0.1% of requests wait; no backlog sample yet.'));
+      }
+      const sizing = report.provisioning;
+      if (sizing) {
+        lines.push('', bold(' Additional accounts'));
+        lines.push(sizing.status === 'no-observed-demand' ? ' 0 for demand observed in the last three full weeks.' : ' Insufficient evidence for a subscription count.');
+        lines.push(dim(' ' + number(sizing.coveredWeeks) + '/' + number(sizing.sampledWeeks) + ' weeks observed continuously; '
+          + number(sizing.weeklyDenied) + ' weekly denials of ' + number(sizing.capacityDenied) + ' capacity denials.'));
+        if (sizing.status !== 'no-observed-demand') lines.push(dim(' Need unmet weekly workload and comparable plan yield.'));
+      }
+    }
+    const header = bold(' Routing analytics · ' + safe(source.name) + ' · ' + state.period) + (source.stale ? yellow(' · stale') : '');
+    const height = Math.max(1, H - 2);
+    state.scroll = Math.min(Math.max(0, lines.length - height), state.scroll);
+    const view = [header, ...lines.slice(state.scroll, state.scroll + height)];
+    while (view.length < H - 1) view.push('');
+    view.push(W < 62 ? ' ↑↓ Scroll  t Time  w Worker  Esc Back' : ' ↑↓ Scroll   t Time window   w Worker   Esc Back');
+    return view;
+  }
+
+  _analyticsDetail(row, W) {
+    const cellW = W >= 54 ? 9 : 7;
+    const labelW = W >= 54 ? 8 : 4;
+    const out = [` ${bold(row.name)}`];
+    if (row.account) out.push(' ' + [row.provider, row.where].filter(Boolean).join(' · '));
+    const head = ' ' + 'Time'.padEnd(labelW)
+      + ['Fresh', 'Read', 'Write', 'Output', 'Total'].map(k => k.padStart(cellW)).join('');
+    out.push(dimUnderline(head));
+    for (const period of ANALYTICS_PERIODS) {
+      const w = row.metrics?.windows[period];
+      const label = (period === 'all' ? 'All' : period) + (w?.partial ? '*' : '');
+      const vals = w ? [w.input, w.cacheRead, w.cacheWrite, w.output, w.input + w.cacheRead + w.cacheWrite + w.output] : [];
+      out.push(' ' + label.padEnd(labelW) + Array.from({ length: 5 }, (_, i) => formatTokens(vals[i]).padStart(cellW)).join(''));
+    }
+    out.push(dim(' Fresh = uncached input.'), dim(' Read/write = cache tokens.'));
+    if (Number.isFinite(row.metrics?.since)) out.push(dim(' Tracking since ' + new Date(row.metrics.since).toISOString().slice(0, 10) + ' UTC'));
+    if (Number.isFinite(row.metrics?.asOf) && Date.now() - row.metrics.asOf > 90_000) {
+      out.push(dim(' Last report ' + new Date(row.metrics.asOf).toISOString().slice(0, 16).replace('T', ' ') + ' UTC'));
+    }
+    if (ANALYTICS_PERIODS.some(key => row.metrics?.windows[key]?.partial)) out.push(dim(' * Incomplete history or estimated historical totals.'));
+    if (row.account) {
+      let terms = subscriptionTermsFor(this.config, row.account);
+      let heading = ' Subscription';
+      if (!terms.length && row.localAccount) {
+        terms = subscriptionTermsFor(this.config, row.localAccount);
+        if (terms.length) heading = ' Local subscription';
+      }
+      out.push('', bold(heading));
+      if (!terms.length) out.push(dim(' No subscription terms configured.'));
+      for (const term of terms) {
+        const amount = term.price != null ? [term.currency, term.price].filter(x => x != null).join(' ') : '';
+        if (amount || term.cadence) out.push(' ' + [amount, term.cadence].filter(Boolean).join(' · '));
+        if (term.nextRenewal) out.push(' Next renewal  ' + term.nextRenewal);
+      }
+    }
+    return out;
+  }
+
   _keyCapacity(k) {
-    if (k === 'w') { this.capacityWindow = this.capacityWindow === 'wk' ? 'ses' : 'wk'; }
+    if (k === 'v') { this._openAnalytics(); }
+    else if (k === 'w') { this.capacityWindow = this.capacityWindow === 'wk' ? 'ses' : 'wk'; }
     else if (k === 'esc' || k === 'q') { this.mode = 'normal'; }
   }
 
@@ -3811,9 +4446,16 @@ export class TUI {
    * (2026-10-13: "the cap setting only changes GLM", "I pinned an account and have no
    * idea how to switch it back", "where is the cap for individual accounts?")
    */
-  _renderRoutingDetail() {
+  _renderRoutingDetail(W = 80, now = Date.now()) {
     // Every line fits 80 columns: a truncated explanation is no explanation.
     const out = [];
+    const recent = this.am.efficiencyOverall?.('last15m', now);
+    const misses = [['claude', 'Claude'], ['glm', 'GLM'], ['codex', 'Codex']]
+      .filter(([key]) => recent?.[key]?.hit != null)
+      .map(([key, label]) => `${label} ${this._missTxt(recent[key].missTokens)}`);
+    if (misses.length) {
+      out.push(truncLine(` Cache misses ${dim('[15m]')}  ${misses.join(' · ')}`, W));
+    }
     const pinned = this.am.routingMode === 'preferred' && this.am.preferredAccountName;
     // The manual pin: state, what it does, and the way out — always visible.
     if (pinned) {
@@ -3829,6 +4471,10 @@ export class TUI {
       out.push(` ${bold('c')} GLM peak cap ${dim('— GLM accounts only, in GLM peak hours. Not Claude.')}`);
     }
     out.push(` ${bold('b')} Wait for busy account  ${cyan(this._stickyBusyLabel())}`);
+    if (this.am.accounts.some(a => a.provider === 'codex')) {
+      const label = this.am._sessionRoutingFor('codex') === 'same-provider' ? 'Stay on ChatGPT' : 'Allow provider switches';
+      out.push(` ${bold('o')} ChatGPT sessions  ${cyan(label)}`);
+    }
     // Where the per-account cap actually is.
     out.push(` ${dim('Usage cap for ONE account:')} ${bold('Esc')} ${dim('then')} ${bold('a')} ${dim('→')} ${bold('u')} ${dim('(Claude or GLM)')}`);
     const capped = this.am.accounts.filter(a => a.capUtilization != null && a.enabled !== false);
@@ -3841,10 +4487,10 @@ export class TUI {
   _renderFooter() {
     switch (this.mode) {
       case 'normal':
-        return ` ${bold('a')} Accounts  ${bold('m')} Routing  ${bold('y')} Capacity  ${bold('p')} People  ${bold('h')} Hide disabled  ${dim('│')}  ${bold('u')} Updates  ${bold('r')} Restart  ${bold('q')} ${serviceMode() ? 'Close view' : 'Stop server'}`;
+        return ` ${bold('a')} Accounts  ${bold('m')} Routing  ${bold('v')} Analytics  ${bold('y')} Capacity  ${bold('p')} People  ${bold('h')} Hide disabled  ${dim('│')}  ${bold('u')} Updates  ${bold('r')} Restart  ${bold('q')} ${serviceMode() ? 'Close view' : 'Stop server'}`;
       case 'capacity': {
         const other = this.capacityWindow === 'wk' ? '5h session' : 'weekly (7d)';
-        return ` ${bold('w')} Show ${cyan(other)}  ${bold('Esc')} Back`;
+        return ` ${bold('w')} Show ${cyan(other)}  ${bold('v')} Activity analytics  ${bold('Esc')} Back`;
       }
       case 'people':
         return ` ${bold('Esc')} Back`;
@@ -3853,9 +4499,17 @@ export class TUI {
         return ` ${bold('c')} Check & apply now  ${bold('t')} Automatic updates: ${state} ↻  ${bold('Esc')} Back`;
       }
       case 'accounts':
-        return ` ${bold('a')} Add account  ${bold('l')} Re-auth (browser)  ${bold('n')} Rename  ${bold('t')} Enable/disable  ${bold('u')} Usage cap  ${bold('d')} Delete  ${bold('Esc')} Back`;
+        return ` ${bold('a')} Add account  ${bold('l')} Re-auth (browser)  ${bold('n')} Rename  ${bold('t')} Enable/disable  ${bold('u')} Usage cap  ${bold('v')} Check quota  ${bold('d')} Delete  ${bold('Esc')} Back`;
+      case 'codexResets': {
+        const auto = this.onSetCodexAutoRedeem ? `  ${bold('a')} Auto: ${this.codexResets.account.autoRedeemReset ? 'on' : 'off'}` : '';
+        const state = this.codexResets;
+        const selectable = state.account.enabled !== false
+          && canRedeemCodexCredit(state.credits[state.selected]);
+        const redeem = this.redeemCodexReset && selectable ? `  ${bold('Enter')} Redeem` : '';
+        return ` ${dim('↑↓')} Select${redeem}  ${bold('r')} Refresh${auto}  ${bold('Esc')} Back`;
+      }
       case 'addtype':
-        return ` ${bold('1')}-${bold('4')} pick a type  ${bold('Esc')} Back`;
+        return ` ${bold('1')}-${bold('5')} pick a type  ${bold('Esc')} Back`;
       case 'routing': {
         const mode = this._routingModeDef(this.am.scheduler?.routingMode || 'sticky');
         const hasProviders = this.am.accounts.some(a => a.type === 'provider');
@@ -3887,13 +4541,17 @@ export class TUI {
         return ` ${bold('f')} Routing: ${cyan(mode.label)} ↻${provPart}${peakPart}  ${bold('Esc')} Back`;
       }
       case 'select': {
+        if (this.selAction === 'codexLogin' || this.selAction === 'codexResets') {
+          const action = this.selAction === 'codexLogin' ? 'Reconnect' : 'View resets';
+          return ` ${dim('↑↓')} Select Codex account  ${bold('Enter')} ${action}  ${bold('Esc')} Cancel`;
+        }
         const act = this.selAction === 'prefer'
           ? 'prefer'
           : this.selAction === 'toggle'
             ? 'enable/disable'
             : this.selAction === 'rename'
               ? 'rename'
-              : 'delete';
+              : this.selAction === 'check quota' ? 'check quota' : 'delete';
         return ` ${dim('↑↓')} select  ${bold('Enter')} ${act}  ${bold('Esc')} cancel`;
       }
       case 'input': {

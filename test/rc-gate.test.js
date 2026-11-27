@@ -12,18 +12,28 @@ import { spawn } from 'node:child_process';
 import net from 'node:net';
 import tls from 'node:tls';
 import http from 'node:http';
-import { readFileSync, mkdtempSync, existsSync, writeFileSync } from 'node:fs';
+import { readFileSync, mkdirSync, mkdtempSync, existsSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as nodeChildProcess from 'node:child_process';
+import { HAVE_OPENSSL, mintPki } from './helpers/rc-gate-pki.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const GATE_DIR = join(__dirname, '..', 'tools', 'rc-gate');
+const CLAUDE_ROUTING_HELPER = join(__dirname, '..', 'tools', 'maxbar', 'claude-routing.py');
 const CA = join(process.env.HOME, 'Library', 'Application Support', 'mkcert', 'rootCA.pem');
-const CERT = process.env.RC_GATE_CERT_PATH || join(GATE_DIR, 'anthropic-mitm.crt');
-const KEY = process.env.RC_GATE_KEY_PATH || join(GATE_DIR, 'anthropic-mitm.key');
-const gateTest = existsSync(CA) && existsSync(CERT) && existsSync(KEY) ? test : test.skip;
+
+// CI has neither the locally-minted MITM fixture (gitignored — it is a private
+// key) nor the developer's mkcert root. Before this guard those tests ENOENT'd
+// and — worse — a spawned-but-unstarted gate leaked its child process, holding
+// `node --test`'s event loop open until the 6h runner cap (measured 2026-09-15:
+// every CI run since the suite landed hung, cancelled at 6h0m). Skipping is the
+// honest state: these pins run wherever the fixtures exist (dev machines); CI
+// covers everything else.
+const MITM_KEY = join(GATE_DIR, 'anthropic-mitm.key');
+const FIXTURES_PRESENT = existsSync(MITM_KEY) && existsSync(CA);
+const gateDescribe = FIXTURES_PRESENT ? test : test.skip;
 
 // ── fake upstreams ────────────────────────────────────────────────────────────
 function fakeAnthropic() {
@@ -91,8 +101,8 @@ function fakeMaxpool() {
 
 function asTLS(httpServer) {
   return tls.createServer({
-    key: readFileSync(KEY),
-    cert: readFileSync(CERT),
+    key: readFileSync(join(GATE_DIR, 'anthropic-mitm.key')),
+    cert: readFileSync(join(GATE_DIR, 'anthropic-mitm.crt')),
   }, sock => httpServer.emit('connection', sock));
 }
 
@@ -145,7 +155,7 @@ function gateFds(gate) {
 }
 
 // Open a CONNECT tunnel + TLS through the gate, like Claude Code does.
-function mitmConnect(gatePort, host = 'api.anthropic.com') {
+function mitmConnect(gatePort, host = 'api.anthropic.com', caPem) {
   return new Promise((resolve, reject) => {
     const sock = net.connect(gatePort, '127.0.0.1', () => {
       sock.write(`CONNECT ${host}:443 HTTP/1.1\r\nHost: ${host}:443\r\n\r\n`);
@@ -154,7 +164,7 @@ function mitmConnect(gatePort, host = 'api.anthropic.com') {
       if (!d.toString().includes('200')) return reject(new Error('CONNECT failed: ' + d.toString().slice(0, 80)));
       const t = tls.connect({
         socket: sock, servername: host,
-        ca: readFileSync(CA), rejectUnauthorized: true,
+        ca: caPem ?? readFileSync(CA), rejectUnauthorized: true,
       }, () => resolve({ tls: t, sock }));
       t.on('error', reject);
     });
@@ -180,7 +190,7 @@ function httpOverTLS(t, method, path, headers, body) {
 }
 
 // ── the suite ─────────────────────────────────────────────────────────────────
-gateTest('rc-gate: create POST arrives upstream COMPLETE (stream-abort regression)', async () => {
+gateDescribe('rc-gate: create POST arrives upstream COMPLETE (stream-abort regression)', async () => {
   const up = fakeAnthropic();
   const ups = asTLS(up.server);
   await new Promise(r => ups.listen(0, r));
@@ -205,7 +215,7 @@ gateTest('rc-gate: create POST arrives upstream COMPLETE (stream-abort regressio
   }
 });
 
-gateTest('rc-gate: /v1/environments/* routes DIRECT (identity), not through the pool', async () => {
+gateDescribe('rc-gate: /v1/environments/* routes DIRECT (identity), not through the pool', async () => {
   // The Remote Control MACHINE registration (bridge create / credential renew / work poll)
   // renews on the saved claude.ai login; pool-routed renewal lands on the wrong account and
   // the server rejects it ("could not renew this environment's credential", launchd hosts
@@ -252,7 +262,7 @@ gateTest('rc-gate: /v1/environments/* routes DIRECT (identity), not through the 
   }
 });
 
-gateTest('rc-gate: /v1/sessions/<id> routes DIRECT (identity), not through the pool', async () => {
+gateDescribe('rc-gate: /v1/sessions/<id> routes DIRECT (identity), not through the pool', async () => {
   // CLI 2.1.269 emits ~21 v1-compat session call sites; routing them through the pool
   // rotated identity-bound CRUD across accounts and 404'd on every non-owner
   // (measured 2026-09-12). Pin the classification both ways.
@@ -291,28 +301,106 @@ gateTest('rc-gate: /v1/sessions/<id> routes DIRECT (identity), not through the p
   }
 });
 
-gateTest('rc-gate: /v1/messages routes to maxpool with profile header', async () => {
+gateDescribe('rc-gate: local Maxbar Pool opts unprofiled inference into all until Direct', async () => {
   const mp = fakeMaxpool();
   await new Promise(r => mp.server.listen(0, r));
+  const home = mkdtempSync(join(tmpdir(), 'rc-gate-maxbar-'));
+  const settings = join(home, '.claude', 'settings.json');
+  mkdirSync(dirname(settings));
+  const original = { env: { KEEP_THIS: 'yes' }, permissions: { deny: ['fixture'] } };
+  writeFileSync(settings, JSON.stringify(original) + '\n');
   const gate = await startGate({
+    HOME: home,
     RC_GATE_PORT: '0',
+    RC_GATE_HOST: '127.0.0.1',
+    RC_GATE_MAXPOOL_HOST: '127.0.0.1',
     RC_GATE_MAXPOOL_PORT: String(mp.server.address().port),
-    RC_GATE_PROFILE: 'all',
+    RC_GATE_PROFILE: '',
   });
+  const proxy = `http://127.0.0.1:${gate.port}`;
+  const send = async (headers = {}) => {
+    const { tls: connection } = await mitmConnect(gate.port);
+    const response = await httpOverTLS(connection, 'POST', '/v1/messages?beta=true',
+      { 'content-type': 'application/json', ...headers }, JSON.stringify({ model: 'claude-opus-5', messages: [] }));
+    assert.match(response, /HTTP\/1\.1 200/);
+    return mp.state.requests.at(-1).headers;
+  };
+  const selectRouting = (mode, address = proxy) => {
+    const result = nodeChildProcess.spawnSync('/usr/bin/python3',
+      [CLAUDE_ROUTING_HELPER, settings, mode, address, CA], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  const waitForProfile = async expected => {
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const actual = (await send())['x-maxpool-profile'];
+      if (actual === expected) return;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    assert.fail(`the running gate did not pick up profile ${expected}`);
+  };
   try {
-    const { tls: t } = await mitmConnect(gate.port);
-    const res = await httpOverTLS(t, 'POST', '/v1/messages?beta=true', { 'content-type': 'application/json' }, JSON.stringify({ model: 'claude-opus-5', messages: [] }));
-    assert.match(res, /HTTP\/1\.1 200/);
-    const msg = mp.state.requests.find(r => r.url.startsWith('/v1/messages'));
-    assert.ok(msg, 'inference reached maxpool');
-    assert.equal(msg.headers['x-maxpool-profile'], 'all', 'profile header applied');
-    assert.ok(!('authorization' in msg.headers), 'client authorization stripped for pool auth');
+    // An existing client can already use the proxy without selecting the new Maxbar mode.
+    writeFileSync(settings, JSON.stringify({ ...original, env: { ...original.env, HTTPS_PROXY: proxy } }) + '\n');
+    const legacy = await send({ authorization: 'Bearer client-fixture-auth' });
+    assert.equal(legacy['x-maxpool-profile'], 'claude', 'legacy unprofiled traffic keeps Claude');
+    assert.ok(!('authorization' in legacy), 'client authorization stripped for pool auth');
+    selectRouting('pool');
+    await waitForProfile('all');
+    const explicit = await send({ 'x-maxpool-profile': 'glm', 'x-maxpool-session': 'fixture' });
+    assert.equal(explicit['x-maxpool-profile'], 'glm');
+    assert.equal(explicit['x-maxpool-session'], 'fixture');
+    selectRouting('pool', 'http://127.0.0.1:1');
+    await waitForProfile('claude');
+    selectRouting('pool');
+    await waitForProfile('all');
+    writeFileSync(settings, '{not settings');
+    await waitForProfile('claude');
+    writeFileSync(settings, JSON.stringify(original) + '\n');
+    selectRouting('pool');
+    await waitForProfile('all');
+    selectRouting('direct');
+    await waitForProfile('claude');
+    assert.deepEqual(JSON.parse(readFileSync(settings, 'utf8')), original);
   } finally {
-    gate.kill(); await new Promise(r => mp.server.close(r));
+    gate.kill();
+    await new Promise(r => mp.server.close(r));
+    rmSync(home, { recursive: true, force: true });
   }
 });
 
-gateTest('rc-gate: a failed /bridge POST is NOT replayed (4090 regression)', async () => {
+for (const { name, host, operator, expected } of [
+  { name: 'operator profile', host: '127.0.0.1', operator: 'kimi', expected: 'kimi' },
+  { name: 'shared listener', host: '0.0.0.0', operator: '', expected: 'claude' },
+]) {
+  gateDescribe(`rc-gate: desktop Pool leaves the ${name} unchanged`, async () => {
+    const mp = fakeMaxpool();
+    await new Promise(resolve => mp.server.listen(0, resolve));
+    const home = mkdtempSync(join(tmpdir(), 'rc-gate-maxbar-scope-'));
+    const settings = join(home, '.claude', 'settings.json');
+    const gate = await startGate({ HOME: home, RC_GATE_PORT: '0', RC_GATE_HOST: host,
+      RC_GATE_MAXPOOL_HOST: '127.0.0.1', RC_GATE_MAXPOOL_PORT: String(mp.server.address().port),
+      RC_GATE_PROFILE: operator });
+    try {
+      const command = nodeChildProcess.spawnSync('/usr/bin/python3',
+        [CLAUDE_ROUTING_HELPER, settings, 'pool', `http://127.0.0.1:${gate.port}`, CA], { encoding: 'utf8' });
+      assert.equal(command.status, 0, command.stderr);
+      await new Promise(resolve => setTimeout(resolve, 1200));
+      for (const profile of [null, 'glm']) {
+        const { tls: connection } = await mitmConnect(gate.port);
+        const headers = { 'content-type': 'application/json', ...(profile && { 'x-maxpool-profile': profile }) };
+        const response = await httpOverTLS(connection, 'POST', '/v1/messages', headers, '{}');
+        assert.match(response, /HTTP\/1\.1 200/);
+        assert.equal(mp.state.requests.at(-1).headers['x-maxpool-profile'], profile || expected);
+      }
+    } finally {
+      gate.kill();
+      await new Promise(resolve => mp.server.close(resolve));
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+}
+
+gateDescribe('rc-gate: a failed /bridge POST is NOT replayed (4090 regression)', async () => {
   let bridgeCalls = 0;
   const up = http.createServer((req, res) => {
     const chunks = [];
@@ -347,7 +435,7 @@ gateTest('rc-gate: a failed /bridge POST is NOT replayed (4090 regression)', asy
   }
 });
 
-gateTest('rc-gate: an idle SSE stream survives (behavior pin; the 09-05 agent-timeout kill is NOT separately mutation-pinned — Node agent timeout only reaps IDLE sockets, so the historical mechanism differs)', async () => {
+gateDescribe('rc-gate: an idle SSE stream survives (behavior pin; the 09-05 agent-timeout kill is NOT separately mutation-pinned — Node agent timeout only reaps IDLE sockets, so the historical mechanism differs)', async () => {
   const up = fakeAnthropic();
   const ups4 = asTLS(up.server);
   await new Promise(r => ups4.listen(0, r));
@@ -375,7 +463,7 @@ gateTest('rc-gate: an idle SSE stream survives (behavior pin; the 09-05 agent-ti
   }
 });
 
-gateTest('rc-gate: fds released after tunnel close (behavior pin; 09-04 leak mechanism not mutation-pinned)', async () => {
+gateDescribe('rc-gate: fds released after tunnel close (behavior pin; 09-04 leak mechanism not mutation-pinned)', async () => {
   const up = fakeAnthropic();
   const ups5 = asTLS(up.server);
   await new Promise(r => ups5.listen(0, r));
@@ -405,9 +493,9 @@ gateTest('rc-gate: fds released after tunnel close (behavior pin; 09-04 leak mec
 // v1 of this fix (adfbd7b) destroyed 134 long-poll streams in 2 live minutes.
 // These pin the v2 semantics: short-RPC create gets a 502 after the stall window;
 // long-poll paths NEVER get a headers timeout.
-gateTest('rc-gate: a stalled upstream on session CREATE errors out (stall timeout)', { timeout: 20_000 }, async () => {
+gateDescribe('rc-gate: a stalled upstream on session CREATE errors out (stall timeout)', { timeout: 20_000 }, async () => {
   // Upstream that accepts TLS and never responds.
-  const stall = tls.createServer({ key: readFileSync(KEY), cert: readFileSync(CERT) }, () => {});
+  const stall = tls.createServer({ key: readFileSync(join(GATE_DIR, 'anthropic-mitm.key')), cert: readFileSync(join(GATE_DIR, 'anthropic-mitm.crt')) }, () => {});
   await new Promise(r => stall.listen(0, '127.0.0.1', r));
   const { port: upPort } = stall.address();
   try {
@@ -432,12 +520,19 @@ gateTest('rc-gate: a stalled upstream on session CREATE errors out (stall timeou
   }
 });
 
-gateTest('rc-gate: a long-poll path with slow headers is NEVER stall-destroyed', { timeout: 20_000 }, async () => {
-  // Upstream that answers /worker/heartbeat only after 4s — longer than the 1.5s
-  // stall window. v1 would have destroyed it; v2 must not.
+// Self-minted PKI (test/helpers/rc-gate-pki.js): runs in CI and never reads the real mitm key.
+// The rest of this file still needs the mkcert fixtures; swapping them wholesale would newly run
+// ~25 never-CI-run tests (macOS-only helpers, lsof, RST/FIN mbuf pins) that I could not verify.
+const pkiTest = HAVE_OPENSSL ? test : test.skip;
+pkiTest('rc-gate: a long-poll path with slow headers is NEVER stall-destroyed', { timeout: 20_000 }, async () => {
+  const pkiDir = mkdtempSync(join(tmpdir(), 'rcgate-pki-'));
+  const pki = mintPki(pkiDir);
+  // Upstream that answers /worker/events (a true long-poll) only after 4s — longer than the
+  // 1.5s stall window. v1 would have destroyed it; v2 must not. (This used to use
+  // /worker/heartbeat, which has since moved to its own short stall budget + hedge.)
   const up = tls.createServer({
-    key: readFileSync(KEY),
-    cert: readFileSync(CERT),
+    key: readFileSync(pki.key),
+    cert: readFileSync(pki.cert),
   }, sock => {
     sock.on('data', () => {
       setTimeout(() => {
@@ -448,19 +543,23 @@ gateTest('rc-gate: a long-poll path with slow headers is NEVER stall-destroyed',
   await new Promise(r => up.listen(0, '127.0.0.1', r));
   const { port: upPort } = up.address();
   try {
-    const gate = await startGate({ RC_GATE_PORT: '0', RC_GATE_DIRECT_HOST: '127.0.0.1', RC_GATE_DIRECT_PORT: String(upPort), RC_GATE_DIRECT_STALL_MS: '1500' });
-    const { tls: t } = await mitmConnect(gate.port);
+    const gate = await startGate({
+      RC_GATE_PORT: '0', RC_GATE_DIRECT_HOST: '127.0.0.1', RC_GATE_DIRECT_PORT: String(upPort), RC_GATE_DIRECT_STALL_MS: '1500',
+      NODE_EXTRA_CA_CERTS: pki.ca, RC_GATE_MITM_CERT: pki.cert, RC_GATE_MITM_KEY: pki.key,
+    });
+    const { tls: t } = await mitmConnect(gate.port, 'api.anthropic.com', readFileSync(pki.ca));
     const got = await new Promise((resolve, reject) => {
       let buf = '';
       const to = setTimeout(() => reject(new Error('no response within 10s — long-poll was stall-destroyed or upstream broken')), 10_000);
       t.on('data', d => { buf += d.toString(); if (buf.includes('200 OK')) { clearTimeout(to); resolve('200'); } });
       t.on('close', () => { clearTimeout(to); reject(new Error('tunnel closed before headers — stall timeout destroyed a long-poll')); });
-      t.write('POST /v1/code/sessions/cse_x/worker/heartbeat HTTP/1.1\r\nhost: api.anthropic.com\r\ncontent-length: 2\r\n\r\n{}');
+      t.write('POST /v1/code/sessions/cse_x/worker/events HTTP/1.1\r\nhost: api.anthropic.com\r\ncontent-length: 2\r\n\r\n{}');
     });
-    assert.equal(got, '200', 'slow-headers heartbeat survives the stall window');
+    assert.equal(got, '200', 'slow-headers long-poll survives the stall window');
     gate.kill();
   } finally {
     up.close();
+    rmSync(pkiDir, { recursive: true, force: true });
   }
 });
 
@@ -490,7 +589,7 @@ function slowAnthropic(holdMs) {
   return { server, seen };
 }
 
-gateTest('rc-gate: a request QUEUED for a socket is not destroyed by the stall timer', async () => {
+gateDescribe('rc-gate: a request QUEUED for a socket is not destroyed by the stall timer', async () => {
   // ONE socket to the upstream; each request occupies it for 2s; stall budget 3s.
   // Geometry: hold < budget < 2*hold (2000 < 3000 < 4000), with ~1s of slack for the
   // two TLS handshakes (client->gate MITM and gate->upstream) — a tighter budget made
@@ -523,7 +622,7 @@ gateTest('rc-gate: a request QUEUED for a socket is not destroyed by the stall t
   } finally { gate.kill(); await new Promise(r => ups.close(r)); }
 });
 
-gateTest('rc-gate: telemetry batches do not consume the Remote Control socket pool', async () => {
+gateDescribe('rc-gate: telemetry batches do not consume the Remote Control socket pool', async () => {
   // Telemetry occupies a socket for 1s; stall budget 1.5s. On its OWN agent the RC
   // lifeline takes the free direct socket and completes in ~1s. On a SHARED pool the
   // lifeline queues 1s behind telemetry, then holds 1s = 2s > 1.5s budget → destroyed.
@@ -632,13 +731,13 @@ async function clientDeathCase(killMode, timeoutMs, { bodyChunks = 40, waitMs = 
   }
 }
 
-gateTest('rc-gate: client hard-kill (RST) mid-upload destroys the pool request', async () => {
+gateDescribe('rc-gate: client hard-kill (RST) mid-upload destroys the pool request', async () => {
   await clientDeathCase('rst', 2000);
 });
-gateTest('rc-gate: client clean-exit (FIN) mid-upload is reaped by the body-arrival deadline', async () => {
+gateDescribe('rc-gate: client clean-exit (FIN) mid-upload is reaped by the body-arrival deadline', async () => {
   await clientDeathCase('fin', 2000);
 });
-gateTest('rc-gate: client hard-kill (RST) mid-upload frees the pool socket at once, no deadline needed', async () => {
+gateDescribe('rc-gate: client hard-kill (RST) mid-upload frees the pool socket at once, no deadline needed', async () => {
   // Small body (gate is still reading, not backpressured): the gate SEES the RST,
   // so the close handler must free the pool leg immediately. Deadline set to 60s
   // and the wait to 5s, so ONLY the close handler can make this pass.
@@ -652,7 +751,7 @@ gateTest('rc-gate: client hard-kill (RST) mid-upload frees the pool socket at on
 // fault of the client. A 600s deadline on ~1,000-tunnel fleets fires exactly at
 // peak load. The deadline must measure CLIENT-side arrival inactivity, not total
 // time-since-request-start.
-gateTest('rc-gate: a request queued behind a long stream is NOT killed by the body deadline', async () => {
+gateDescribe('rc-gate: a request queued behind a long stream is NOT killed by the body deadline', async () => {
   let finishFirst = null;
   const poolSrv = http.createServer((req, res) => {
     const chunks = []; req.on('data', c => chunks.push(c));
@@ -712,7 +811,7 @@ gateTest('rc-gate: a request queued behind a long stream is NOT killed by the bo
 
 // Pin the CLEAR side of the deadline: a healthy request whose body finishes, then
 // whose RESPONSE streams far longer than the deadline, must never be cut.
-gateTest('rc-gate: a completed body with a long streaming response is never cut by the deadline', async () => {
+gateDescribe('rc-gate: a completed body with a long streaming response is never cut by the deadline', async () => {
   const DEADLINE_MS = 800;
   const poolSrv = http.createServer((req, res) => {
     req.resume();
@@ -743,7 +842,7 @@ gateTest('rc-gate: a completed body with a long streaming response is never cut 
   }
 });
 
-gateTest('rc-gate: deadline timer is cleared when the body ends (unit-level pin)', async () => {
+gateDescribe('rc-gate: deadline timer is cleared when the body ends (unit-level pin)', async () => {
   // The previous behavioral pin survived its own mutant: up/socket destroy after a
   // completed body doesn't always kill the piped response, so the clear could be
   // deleted with no visible failure. Pin the CLEAR directly via the debug line.
@@ -785,7 +884,7 @@ test('rc-gate live route switch: direct mode routes api.anthropic.com traffic pa
   assert.match(idx, /case 'route':/, 'maxpool route subcommand exists');
 });
 
-gateTest('rc-gate live route switch BEHAVIOR: file=direct bypasses the pool mid-flight, no gate restart (owner 2026-11-01)', async () => {
+gateDescribe('rc-gate live route switch BEHAVIOR: file=direct bypasses the pool mid-flight, no gate restart (owner 2026-11-01)', async () => {
   const switchFile = mkdtempSync(join(tmpdir(), 'rt-')) + '/route';
   writeFileSync(switchFile, 'direct\n');
   const poolHits = [];
