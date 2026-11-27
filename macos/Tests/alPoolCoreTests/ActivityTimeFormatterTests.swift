@@ -1,3 +1,5 @@
+// XCTest needs full Xcode; this repo is also built with command-line tools only.
+#if canImport(XCTest)
 import XCTest
 @testable import alPoolCore
 
@@ -28,3 +30,4 @@ final class ActivityTimeFormatterTests: XCTestCase {
         XCTAssertEqual(ActivityTimeFormatter.localTime("unknown"), "unknown")
     }
 }
+#endif

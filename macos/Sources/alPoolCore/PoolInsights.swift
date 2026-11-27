@@ -31,6 +31,14 @@ public struct PoolInfo: Decodable, Identifiable, Sendable {
     public let ok: Bool
     public let lastError: String?
     public let callerWindows: [String: PersonWindows]?
+    /// The linked pool's accounts as of its last status poll.
+    public let accounts: [PoolAccountLoad]?
+}
+
+public struct PoolAccountLoad: Decodable, Sendable {
+    public let name: String?
+    /// Every teammate's requests on this account, yours included.
+    public let inFlight: Int?
 }
 
 public struct PersonCount: Decodable, Sendable {

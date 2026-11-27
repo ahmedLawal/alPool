@@ -1,3 +1,5 @@
+// XCTest needs full Xcode; this repo is also built with command-line tools only.
+#if canImport(XCTest)
 import XCTest
 @testable import alPoolCore
 
@@ -76,3 +78,4 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(resolved.standardizedFileURL, node.standardizedFileURL)
     }
 }
+#endif

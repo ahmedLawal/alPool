@@ -1,3 +1,5 @@
+// XCTest needs full Xcode; this repo is also built with command-line tools only.
+#if canImport(XCTest)
 import XCTest
 @testable import alPoolCore
 
@@ -133,3 +135,4 @@ final class QuotaNotificationEngineTests: XCTestCase {
         date.timeIntervalSince1970 * 1_000
     }
 }
+#endif

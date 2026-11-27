@@ -39,61 +39,79 @@ struct AccountInsights: View {
 struct PeopleView: View {
     let snapshot: ControlSnapshot
     @State private var period = "d7"
+    @State private var sortOrder = [KeyPathComparator(\PersonRow.tokens, order: .reverse)]
 
     var body: some View {
-        List {
-            Picker("Usage window", selection: $period) {
-                Text("24 hours").tag("h24")
-                Text("7 days").tag("d7")
-                Text("30 days").tag("d30")
-            }.pickerStyle(.segmented).labelsHidden()
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                Picker("Usage window", selection: $period) {
+                    Text("24 hours").tag("h24")
+                    Text("7 days").tag("d7")
+                    Text("30 days").tag("d30")
+                }.pickerStyle(.segmented).labelsHidden()
 
-            peopleSection("Local pool", people: snapshot.callerWindows ?? [:])
-            ForEach(snapshot.pools ?? []) { pool in
-                Section {
-                    Label(pool.ok ? "Connected" : "Unavailable", systemImage: pool.ok ? "cloud.fill" : "cloud.slash")
-                        .foregroundStyle(pool.ok ? Color.secondary : Color.orange)
-                    if let message = pool.lastError, !pool.ok { Text(message).font(.caption).foregroundStyle(.secondary) }
-                } header: { Text(pool.name) }
-                peopleSection("\(pool.name) · People", people: pool.callerWindows ?? [:])
-            }
-            Section {
-                Text("Usage is shown separately for each pool to avoid counting forwarded requests twice. Named callers appear when client identities are configured.")
+                peopleTable("Local pool", people: snapshot.callerWindows ?? [:])
+                ForEach(snapshot.pools ?? []) { pool in
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text(pool.name).font(.headline)
+                            Label(pool.ok ? "Connected" : "Unavailable", systemImage: pool.ok ? "cloud.fill" : "cloud.slash")
+                                .font(.caption)
+                                .foregroundStyle(pool.ok ? Color.secondary : Color.orange)
+                        }
+                        if let message = pool.lastError, !pool.ok {
+                            Text(message).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    peopleTable("\(pool.name) · People", people: pool.callerWindows ?? [:])
+                }
+                Text("Usage is shown separately for each pool to avoid counting forwarded requests twice. Named callers appear when client identities are configured. Tokens per request is the average tokens one request uses; lower is more efficient. Click a column header to sort.")
                     .font(.caption).foregroundStyle(.secondary)
             }
+            .padding()
         }
         .navigationTitle("People")
     }
 
-    private func count(_ windows: PersonWindows, previous: Bool = false) -> PersonCount? {
-        switch period {
-        case "h24": previous ? windows.h24p : windows.h24
-        case "d30": previous ? windows.d30p : windows.d30
-        default: previous ? windows.d7p : windows.d7
-        }
-    }
-
-    @ViewBuilder private func peopleSection(_ title: String, people: [String: PersonWindows]) -> some View {
-        Section(title) {
+    @ViewBuilder private func peopleTable(_ title: String, people: [String: PersonWindows]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
             if people.isEmpty {
                 Text("No named callers yet").foregroundStyle(.secondary)
             } else {
-                ForEach(people.keys.sorted(), id: \.self) { name in
-                    if let windows = people[name] {
-                        HStack {
-                            Label(name, systemImage: "person.circle").font(.headline)
-                            Spacer()
-                            VStack(alignment: .trailing, spacing: 4) {
-                                Text("\(count(windows)?.req ?? 0) requests · \(compactTokens(count(windows)?.tok ?? 0)) tokens")
-                                if let previous = count(windows, previous: true) {
-                                    let delta = (count(windows)?.req ?? 0) - previous.req
-                                    Text("\(delta >= 0 ? "+" : "")\(delta) requests vs previous period")
-                                        .font(.caption).foregroundStyle(.secondary)
-                                }
-                            }.monospacedDigit()
-                        }.padding(.vertical, 5)
+                let rows = people.map { PersonRow(name: $0.key, windows: $0.value, period: period) }
+                    .sorted(using: sortOrder)
+                Table(rows, sortOrder: $sortOrder) {
+                    TableColumn("Person", value: \.name) { row in
+                        Label(row.name, systemImage: "person.circle")
+                    }
+                    TableColumn("Requests", value: \.requests) { row in
+                        VStack(alignment: .trailing, spacing: 2) {
+                            Text(row.requests.formatted())
+                            if let delta = row.requestDelta {
+                                Text("\(delta >= 0 ? "+" : "")\(delta.formatted()) vs previous")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                    }
+                    TableColumn("Tokens", value: \.tokens) { row in
+                        Text(compactTokens(row.tokens))
+                            .frame(maxWidth: .infinity, alignment: .trailing)
+                    }
+                    TableColumn("Tokens per request", value: \.tokensPerRequestSort) { row in
+                        VStack(alignment: .trailing, spacing: 2) {
+                            Text(row.tokensPerRequest.map { compactTokens(Int($0.rounded())) } ?? "—")
+                            if let change = row.efficiencyChange {
+                                Text("\(change >= 0 ? "+" : "")\(change)% vs previous")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .trailing)
                     }
                 }
+                .monospacedDigit()
+                .frame(height: CGFloat(rows.count) * 44 + 32)
             }
         }
     }
@@ -102,6 +120,45 @@ struct PeopleView: View {
         if value >= 1_000_000 { return String(format: "%.1fM", Double(value) / 1_000_000) }
         if value >= 1_000 { return String(format: "%.1fK", Double(value) / 1_000) }
         return "\(value)"
+    }
+}
+
+struct PersonRow: Identifiable {
+    let name: String
+    let requests: Int
+    let tokens: Int
+    let requestDelta: Int?
+    let tokensPerRequest: Double?
+    /// Percent change in tokens per request vs the previous period.
+    let efficiencyChange: Int?
+
+    var id: String { name }
+    /// People with no requests sort after everyone with a figure.
+    var tokensPerRequestSort: Double { tokensPerRequest ?? .greatestFiniteMagnitude }
+
+    init(name: String, windows: PersonWindows, period: String) {
+        let current: PersonCount?
+        let previous: PersonCount?
+        switch period {
+        case "h24": current = windows.h24; previous = windows.h24p
+        case "d30": current = windows.d30; previous = windows.d30p
+        default: current = windows.d7; previous = windows.d7p
+        }
+        self.name = name
+        requests = current?.req ?? 0
+        tokens = current?.tok ?? 0
+        requestDelta = previous.map { (current?.req ?? 0) - $0.req }
+        tokensPerRequest = Self.perRequest(current)
+        if let now = tokensPerRequest, let before = Self.perRequest(previous), before > 0 {
+            efficiencyChange = Int(((now - before) / before * 100).rounded())
+        } else {
+            efficiencyChange = nil
+        }
+    }
+
+    private static func perRequest(_ count: PersonCount?) -> Double? {
+        guard let count, count.req > 0 else { return nil }
+        return Double(count.tok) / Double(count.req)
     }
 }
 
