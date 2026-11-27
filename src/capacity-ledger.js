@@ -956,8 +956,14 @@ export class CapacityLedger {
     if (id) this.appliedDrains.add(id);
   }
 
-  static mergeDelta(basePayload, beforePayload, afterPayload) {
-    const ledger = CapacityLedger.fromSerialized(basePayload);
+  /** `now` is the clock the payloads were written with. fromSerialized reads it to
+   *  decide which saved history is still inside its retention window, so a caller
+   *  that works on a controlled clock must pass it: left on the real clock, history
+   *  written "7 days ago" on that clock is dropped as too old (upstream test
+   *  `post-handoff usage merges…` started failing on 2026-11-27 12:31Z, seven days
+   *  after its fixed date). */
+  static mergeDelta(basePayload, beforePayload, afterPayload, { now = () => Date.now() } = {}) {
+    const ledger = CapacityLedger.fromSerialized(basePayload, { now });
     ledger.applyDrain(CapacityLedger.drainDelta(beforePayload, afterPayload));
     return ledger.serialize();
   }

@@ -81,6 +81,24 @@ MaxPool serves Claude Code and native Codex. The account analytics change adds c
 
 ## Decisions
 
+### 2026-11-27 · `mergeDelta` reads the caller's clock, so its test passes on any date
+
+**Context:** upstream's test `post-handoff usage merges into the new worker…`
+(`test/account-cache.test.js`) uses a fixed date, 2026-11-20 12:30Z, but
+`CapacityLedger.mergeDelta` restored its payload on the REAL clock. Saved history
+older than its retention window is dropped on restore, so from 2026-11-27 12:31Z
+(seven days after the fixed date) the merge kept 4 reads instead of 19 and the test
+failed: on the merged tree and on pure upstream 1074c0a alike (files byte-identical
+to upstream). It passed in three full runs earlier the same day, all before 12:31Z.
+**Decision:** `mergeDelta(base, before, after, { now })` takes the clock the payloads
+were written with and passes it to `fromSerialized`; the test passes its fixed clock.
+The default stays the real clock, and the one production caller of `fromSerialized`
+(`account-manager.js`, at boot) is unchanged, so live behaviour is identical:
+`mergeDelta` itself has no production caller.
+**Consequences:** both files that call `mergeDelta` pass with the real clock moved
+to 2026-11-27, 2026-12-27 and 2027-11-27. The next upstream merge should carry this
+upstream or take upstream's own fix if it arrives first.
+
 ### 2026-11-27 · The Mac app's Overview answers "what can I use now and what comes back"
 
 **Context:** the Overview listed accounts and repeated the per-account charts, but
