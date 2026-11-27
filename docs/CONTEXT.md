@@ -81,14 +81,15 @@ MaxPool serves Claude Code and native Codex. The account analytics change adds c
 
 ## Decisions
 
-### 2026-11-27 · Merge Maxpool v1.24.126 and its follow-up fixes (5113343) into alPool
+### 2026-11-27 · Merge Maxpool v1.24.127 into alPool
 
 **Context:** the six-hour sync job could not merge upstream 8a90799 (v1.24.126)
 automatically (13 conflicting files), so alPool stayed on v1.24.112. Upstream then
 added three commits (5113343: a spent reset puts a parked account back in service),
-which merge cleanly on top. The first merge was done by hand and then
-held: its validation failed five tests.
-**Decision:** merge upstream/main through 5113343 with the fork's identity and
+which merge cleanly on top; 1074c0a is the v1.24.127 version bump (one line conflicts
+in package.json: the fork keeps its own package name). The first merge was done by
+hand and then held: its validation failed five tests.
+**Decision:** merge upstream/main through 1074c0a with the fork's identity and
 fork-only features on top (`alpool` package identity, `[alPool]` branding, the
 native app's control service, the activity feed, upstream sync, update controls).
 Findings from validation, all fixed in the merge:
@@ -111,7 +112,7 @@ Findings from validation, all fixed in the merge:
   `tui-terminal-pty`; `ALPOOL_RUN_PTY_RACES=1` runs them. Not a fork defect and
   not fixed here.
 **Consequences:** `npm test` and `npm run lint` pass on the merged tree
-(2026-11-27, at 5113343 merged: 2,756 tests, 2,707 passed, 0 failed, 49 skipped;
+(2026-11-27, at 1074c0a merged: 2,756 tests, 2,707 passed, 0 failed, 49 skipped;
 no file needed the suite's one retry). The native app was not changed by this merge, but it is
 rebuilt against it. Next merge: diff `src/index.js` around
 `persistLiveConfig` first; upstream and the fork both edit the settings writer.
