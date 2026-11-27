@@ -423,3 +423,10 @@ test('maybeCheckForUpdate distinguishes unreachable sources from up-to-date', as
   assert.equal(npmInstallFailure.error, 'EACCES');
   assert.equal(npmInstallFailure.phase, 'install');
 });
+
+test('a local candidate stays ahead of the prior published patch until its release ships', () => {
+  assert.equal(compareVersions('1.24.112', '1.24.113-local.7'), -1);
+  assert.equal(compareVersions('1.24.113-local.10', '1.24.113-local.7'), 1);
+  assert.equal(compareVersions('1.24.113', '1.24.113-local.10'), 1);
+  assert.equal(compareVersions('1.24.113+mac', '1.24.113'), 0);
+});

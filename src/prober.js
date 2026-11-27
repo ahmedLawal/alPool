@@ -10,6 +10,7 @@
 import { fetchUsage, fetchProviderUsage } from './oauth.js';
 import { listResetCards, redeemResetCard, fetchZaiModelUsage } from './zai-reset-cards.js';
 import { listSubscriptions, monthlyPriceUSD } from './zai-subs.js';
+import { rememberZaiTerms } from './subscription-terms.js';
 import { listResetGrants, claimResetGrant, appliesTo, clearsGeneralWeekly } from './claude-reset-grants.js';
 import { decideZai, decideClaudeWithReason, CLAUDE_WALL_WEEKLY } from './reset-policy.js';
 import { zaiHourlyCalls, compareOutsideUsage, isUsableZaiUsage, OUTSIDE_CHECK_MS } from './outside-usage.js';
@@ -21,13 +22,24 @@ export { GRANTS_EVERY_MS, GRANTS_RETRY_MS, CLAIM_BACKOFF_STEPS_MS, CLAIM_BACKOFF
 // How often a subscription-latched account is rechecked (one probe + at most one
 // token refresh per window — cheap, and bounded so a truly canceled plan isn't hammered).
 export const SUB_RECHECK_MS = 30 * 60_000;
+// A full week with a confirmed EMPTY grant listing has nothing to act on until
+// one of: the natural reset, the listing's cooldown expiring, a locally observed
+// claim, or an owner-requested check (all handled in _usageDeferredUntil). The
+// only thing those can't see is a grant issued, or a reset redeemed, outside this
+// pool, so that is sampled once a day: one listing plus one usage read, both on
+// the shared /api/oauth/usage endpoint. An external refill is therefore visible
+// up to this long after it happens.
+export const EXHAUSTED_NO_GRANTS_MS = 24 * 60 * 60_000;
+// After downtime many accounts can be overdue for that daily check at once. At
+// most this many run per sweep; the rest follow one sweep apart.
+export const EMPTY_INVENTORY_CHECKS_PER_SWEEP = 1;
 
 // The sweep-decision skips that mean "this tick's LISTING can't be trusted" — the
 // only skips after a successful probe that hand a held wall to the rescue (r2 #1).
 const STALE_LISTING_SKIPS = new Set(['listing stale', 'listing failed']);
 
 export class Prober {
-  constructor(accountManager, { intervalMs = 0, probeFn = fetchUsage, providerProbeFn = fetchProviderUsage, grantsFn = listResetGrants, timeoutMs = 10_000, log = console.log, usageGapMs = null, zaiUsageFn = fetchZaiModelUsage, cardsFn = listResetCards, now = Date.now } = {}) {
+  constructor(accountManager, { intervalMs = 0, probeFn = fetchUsage, providerProbeFn = fetchProviderUsage, grantsFn = listResetGrants, timeoutMs = 10_000, log = console.log, usageGapMs = null, zaiUsageFn = fetchZaiModelUsage, cardsFn = listResetCards, now = Date.now, codexProbeFn = fetchCodexUsage, codexCatalogFn = listNativeCodexModels, onCodexQuota } = {}) {
     this.am = accountManager;
     // Injectable like probeFn: the default hits api.anthropic.com, so a harness that
     // doesn't stub it makes a REAL network call per oauth sweep (a test then passes
@@ -35,6 +47,9 @@ export class Prober {
     this.grantsFn = grantsFn;
     this.intervalMs = intervalMs;
     this.probeFn = probeFn;
+    this.codexProbeFn = codexProbeFn;
+    this.codexCatalogFn = codexCatalogFn;
+    this.onCodexQuota = onCodexQuota;
     this.providerProbeFn = providerProbeFn;
     this.timeoutMs = timeoutMs;
     this.log = log;
@@ -117,7 +132,8 @@ export class Prober {
         // token), so its access token is dead and every probe fails — each failure
         // widens the shared inter-probe gap and slows the HEALTHY rows. Its quota is
         // shown from the cloud mirror (am.remoteRowFor), not from a local probe.
-        const oauth = this.am.accounts.filter(a => a.type === 'oauth' && a.credential && !a.refreshDead && !a.poolBenchedBy);
+        const oauth = this.am.accounts.filter(a => a.type === 'oauth' && a.provider !== 'codex' && a.credential && !a.refreshDead && !a.remote && !a.poolBenchedBy);
+        const codex = this.am.accounts.filter(a => a.codexAuth === 'native' && a.credential && !a.refreshDead && !a.poolBenchedBy);
         // Pool links are probed by their own PoolLink status poll, not here.
         const providers = this.am.accounts.filter(a => a.type === 'provider' && a.credential);  // 'pool' rows are excluded by type
 
@@ -129,20 +145,52 @@ export class Prober {
         // Probe the OAuth accounts ONE AT A TIME, paced across the interval, and back
         // off on a 429 — so the whole fleet refreshes instead of self-throttling.
         const providerWork = Promise.all(providers.map(a => this.probeProvider(a)));
+        const codexWork = this._probeCodexAccounts(codex);
         // Rotate the start account each sweep so no account is systematically the
         // oldest-refreshed (the serialized sweep would otherwise always probe the
         // last account last).
+        const nextSweep = this.intervalMs > 0 ? this._now() + this.intervalMs : null;
         const start = oauth.length ? (this._sweepStart++ % oauth.length) : 0;
+        let inventoryChecks = 0;
         for (let i = 0; i < oauth.length; i++) {
           if (this._stopping) break;
+          const account = oauth[(start + i) % oauth.length];
+          const q = account.quota ||= {};
+          q.probeIntervalMs = this.intervalMs;
+          const due = this._usageDeferredUntil(account);
+          if (due > this._now()) {
+            q.probeNextCheckAt = due;
+            // The usage endpoint is waiting. The independent claim endpoint can
+            // still rescue an existing hold if other accounts have lost room.
+            if (q.probeRetryAt > this._now() && !account.subscriptionGone) {
+              try { await this._rescueHeldWall(account, { refreshToken: true }); } catch { /* keep other accounts checking */ }
+            }
+            continue; // no usage pacing slot or grant listing for a deferred row
+          }
+          if (this._emptyInventoryCheckOnly(account)) {
+            if (inventoryChecks >= EMPTY_INVENTORY_CHECKS_PER_SWEEP) {
+              q.probeNextCheckAt = nextSweep;   // overdue daily check, next sweep's turn
+              continue;
+            }
+            inventoryChecks++;
+          }
           await this._paceUsage();
           if (this._stopping) break;
-          const r = await this.probeOne(oauth[(start + i) % oauth.length]);
+          q.probeRecheckRequested = false;
+          q.probeChecking = true;
+          let r;
+          try {
+            r = await this.probeOne(account);
+          } finally {
+            q.probeChecking = false;
+            q.probeNextCheckAt = this._usageDeferredUntil(account) || nextSweep;
+          }
           this._lastUsageProbeAt = Date.now();
           if (r && r.status === 429) this._bumpUsageGap();
           else if (r && r.ok) this._relaxUsageGap();
         }
         await providerWork.catch(() => {});
+        await codexWork;
       } finally {
         this._running = false;
         this._inflight = null;
@@ -153,6 +201,163 @@ export class Prober {
       }
     })();
     return this._inflight;
+  }
+
+  async _probeCodexAccounts(accounts) {
+    for (const account of accounts) {
+      if (this._stopping) break;
+      const present = () => this.am.accounts[account.index] === account && !account.poolBenchedBy;
+      try {
+        if (!present() || !await this.am.ensureTokenFresh(account.index) || !present()) continue;
+        let sentAt = this._now();
+        let credential = account.credential;
+        let usage = await this._withTimeout(this.codexProbeFn(account));
+        if (usage?.status === 401 && present() && account.enabled !== false && !this._stopping) {
+          if (account.credential === credential) await this.am.ensureTokenFresh(account.index, true);
+          if (present() && account.credential !== credential && !this._stopping) {
+            sentAt = this._now();
+            credential = account.credential;
+            usage = await this._withTimeout(this.codexProbeFn(account));
+          }
+        }
+        if (!present() || account.credential !== credential) continue;
+        if (usage && !usage.error) {
+          this.am.applyCodexUsageData(account.index, usage, { sentAt });
+          if (!this._stopping && account.autoRedeemReset === true) await this.onCodexQuota?.(account);
+        } else this.am.recordProbeError?.(account.index, usage?.error || 'probe timed out', usage?.status ?? null);
+        if (present() && !this._stopping && !account.refreshDead
+          && this._now() - (account.quota.codexCatalogCheckedAt || 0) >= 5 * 60_000) {
+          const catalog = await this._withTimeout(this.codexCatalogFn(account, { etag: account.quota.codexCatalogEtag }));
+          if (catalog && present() && account.credential === credential) {
+            if (!catalog.notModified) account.quota.codexModels = catalog.models;
+            account.quota.codexCatalogEtag = catalog.etag;
+            account.quota.codexCatalogVersion = catalog.version;
+            account.quota.codexCatalogCheckedAt = this._now();
+          }
+        }
+      } catch { /* Existing quota and entitlements remain available on transient errors. */ }
+    }
+  }
+
+  requestUsageRecheck(account) {
+    if (account?.type !== 'oauth' || account.provider === 'codex' || account.remote || account.poolBenchedBy
+        || account.refreshDead || !account.credential) return 'Select a local Claude subscription';
+    if (this.intervalMs <= 0 || this._stopping || this.am.writerLease === false) return 'Quota checks are paused';
+    const q = account.quota;
+    if (q.probeRetryAt > this._now()) return 'Provider requested a wait before the next quota check';
+    if (q.probeChecking) return 'Quota check already in progress';
+    if (this._subscriptionRecheckAt(account) > this._now()) {
+      return 'Subscription unavailable. Waiting for the scheduled quota recheck';
+    }
+    q.probeRecheckRequested = true;
+    q.probeNextCheckAt = null;
+    return `Quota check queued for the next scheduled check (~${Math.ceil(this.intervalMs / 1000)}s)`;
+  }
+
+  _subscriptionRecheckAt(account) {
+    if (!account.subscriptionGone) return 0;
+    // Restored/legacy latches may have no timestamp. Start their window once.
+    account._subRecheckAt ||= this._now();
+    return account._subRecheckAt + SUB_RECHECK_MS;
+  }
+
+  _usageDeferredUntil(account) {
+    const now = this._now();
+    const q = account.quota || {};
+    // The provider's 429 deadline also applies to a one-shot/manual sweep.
+    const retryAt = q.probeRetryAt > now ? q.probeRetryAt : 0;
+    if (account.subscriptionGone) {
+      const due = this._subscriptionRecheckAt(account);
+      return Math.max(retryAt, due > now ? due : 0);
+    }
+    const empty = this._emptyInventoryWait(account);
+    if (!empty) {
+      // Unknown, pending, stale-by-failure or non-empty inventory (and a recent
+      // claim or requested check) stays on the grant-list cadence.
+      const weekly = this._weeklyIdle(account, now);
+      const due = weekly ? Math.min(q.lastProbeOkAt + GRANTS_EVERY_MS, q.unified7dReset ?? Infinity, this._cooldownAt(account)) : 0;
+      return Math.max(retryAt, due > now ? due : 0);
+    }
+    const due = Math.min(empty.inventoryAt, empty.resetAt, empty.cooldownAt);
+    return Math.max(retryAt, due > now ? due : 0);
+  }
+
+  _claimedSinceProbe(account) {
+    const q = account.quota || {};
+    return Boolean(account.lastClaimAt && account.lastClaimAt >= (q.lastProbeOkSentAt || q.lastProbeOkAt));
+  }
+
+  _pendingGrant(account, now, { emptyListing = false, ignoreListingStale = false } = {}) {
+    const listing = account.resetGrants;
+    // A snapshot restored at boot is stale only because it is old, not because a
+    // read failed; for a confirmed-empty listing the daily schedule covers its age.
+    // Only that path is exempt: a restored non-empty listing stays pending, so its
+    // first live listing is not delayed past the first sweep after boot.
+    const restoredOnly = emptyListing && listing?.restored === true && !listing.lastError;
+    const listingPending = listing?.stale && !restoredOnly && !ignoreListingStale;
+    return Boolean(listingPending || this.am.isHoldingWall?.(account, now));
+  }
+
+  /** A full week with a successful read and nothing asking for an earlier probe:
+   *  no claim since it, no pending grant, no requested check. */
+  _weeklyIdle(account, now, pendingOpts) {
+    const q = account.quota || {};
+    return Boolean(this.intervalMs > 0 && q.unified7d >= 1 && q.lastProbeOkAt
+      && !this._claimedSinceProbe(account) && !this._pendingGrant(account, now, pendingOpts) && !q.probeRecheckRequested);
+  }
+
+  _cooldownAt(account) {
+    const listing = account.resetGrants;
+    const q = account.quota || {};
+    return listing?.cooldownUntil > q.lastProbeOkAt ? listing.cooldownUntil : Infinity;
+  }
+
+  /** A full week whose grant listing is CONFIRMED empty (a successful read, no
+   *  pending next grant) has no reason to be read before its natural reset, the
+   *  listing's cooldown, an observed claim or a manual check, plus the daily
+   *  inventory sample. Returns those wake times, or null for any other state. */
+  _emptyInventoryWait(account) {
+    const q = account.quota || {};
+    const listing = account.resetGrants;
+    const now = this._now();
+    const confirmedEmpty = listing?.checkedAt && Array.isArray(listing.grants) && listing.grants.length === 0
+      && !listing.nextGrantId;
+    if (!confirmedEmpty) return null;
+    // A disabled account is never listed again, so its listing can only go stale
+    // once and stay that way; that must not keep it on the every-sweep cadence.
+    const disabled = account.enabled === false;
+    const weekly = this._weeklyIdle(account, now, { emptyListing: true, ignoreListingStale: disabled });
+    if (!weekly) return null;
+    // The daily sample is one listing plus one usage read, so it is anchored on the
+    // OLDER of the two successes: a usage read that failed after a good listing must
+    // not push the retry a day out, and a DISABLED account (never listed, so its
+    // checkedAt never moves) is paced by its own successful usage reads instead of
+    // being due on every sweep.
+    const anchor = disabled ? q.lastProbeOkAt : Math.min(listing.checkedAt, q.lastProbeOkAt);
+    let inventoryAt = anchor + EXHAUSTED_NO_GRANTS_MS;
+    if (inventoryAt > now + EXHAUSTED_NO_GRANTS_MS) {
+      // The anchor is in the future (the clock stepped back, or the state was saved
+      // by a skewed clock). Pin ONE absolute deadline at most a day out, so the
+      // skew cannot defer the check by skew + 24 h; a sliding now + 24 h would
+      // never come due. A newer anchor (a successful read) replaces the pin.
+      if (account._inventoryPin?.anchor !== anchor) {
+        account._inventoryPin = { anchor, at: now + EXHAUSTED_NO_GRANTS_MS };
+      }
+      inventoryAt = account._inventoryPin.at;
+    }
+    return {
+      inventoryAt,
+      resetAt: q.unified7dReset ?? Infinity,
+      cooldownAt: this._cooldownAt(account),
+    };
+  }
+
+  /** Due only because the daily inventory sample came up (not the reset, a
+   *  cooldown, a claim or a manual check): the checks the per-sweep cap spaces out. */
+  _emptyInventoryCheckOnly(account) {
+    const empty = this._emptyInventoryWait(account);
+    const now = this._now();
+    return Boolean(empty && empty.inventoryAt <= now && empty.resetAt > now && empty.cooldownAt > now);
   }
 
   /** Wait until the current usage-probe gap has elapsed since the last usage
@@ -224,9 +429,13 @@ export class Prober {
         if (account.provider === 'zai' && this.am.applyMonthlyPrice) {
           try {
             if (!account._subsCheckedAt || Date.now() - account._subsCheckedAt > 24 * 3600_000) {
-              const subs = await this._withTimeout(listSubscriptions(account.credential));
+              const credential = account.credential;
+              const subs = await this._withTimeout(listSubscriptions(credential));
               account._subsCheckedAt = Date.now();
-              if (subs && !subs.error) this.am.applyMonthlyPrice(account.index, monthlyPriceUSD(subs.subscriptions));
+              if (subs && !subs.error && account.credential === credential) {
+                this.am.applyMonthlyPrice(account.index, monthlyPriceUSD(subs.subscriptions));
+                rememberZaiTerms(account, subs.subscriptions);
+              }
             }
           } catch { /* price is display-only */ }
         }
@@ -306,13 +515,32 @@ export class Prober {
         this._cardRetryUntil.set(key, 0);               // success clears any backoff
         this._cardTries?.set(key, 0);                   // ...and the failure count (red-team 2026-10-23)
         this.log(`[reset-card] ${account.name}: card ${act.card.recordId} redeemed`);
+        // The reset opened a new window: a "rate limited" bench from the old one is
+        // stale now (live 2026-11-27: three z.ai accounts sat parked up to 24h behind a
+        // bench set before their weekly card was redeemed). The usage bars still show the
+        // old window until the re-read below, so an account whose week reads full stays
+        // refused until that read lands.
+        if (this.am.clearRateLimited?.(account.index)) {
+          this.log(`[reset-card] ${account.name}: rate-limit bench lifted by the reset`);
+        }
         // A4: remove the redeemed card from the stored list BEFORE the follow-up
         // read — if that read fails (or is drifted), the stale-kept list must not
         // keep counting a card that no longer exists (pre-mortem #17).
+        this.am.noteRoutingRefill?.(account, act.resetType === 'WEEK' ? 'wk' : 'ses');
         this.am.removeResetCard?.(account.index, act.card.recordId);
         if (this.am.applyResetCards) {
           const fresh = await this._withTimeout(listResetCards(account.credential));
           if (fresh && !fresh.error) this.am.applyResetCards(account.index, fresh);
+        }
+        // The usage bars still show the OLD window (100%) until the next sweep, and
+        // routing refuses an account whose week reads full — so the fresh week above
+        // would stay unusable for up to a minute. Re-read this account's usage now.
+        // A failed or missing read changes nothing: the sweep refreshes it as before.
+        if (this.providerProbeFn) {
+          try {
+            const usage = await this._withTimeout(this.providerProbeFn(account));
+            if (usage && !usage.error) this.am.applyProviderUsage(account.index, usage);
+          } catch { /* the sweep re-reads it */ }
         }
       } else {
         const tries = (this._cardTries?.get(key) || 0) + 1;
@@ -374,7 +602,10 @@ export class Prober {
         // claimed at — is the general wall's claim (r3 #3, r4 #3); only one that
         // CLEARS it retires the hold (r5 #1, same rule as the 429 fast path). A
         // Fable-only grant refills nothing the hold is waiting on.
-        if (appliesTo(act.grant).includes('general')) account.lastGeneralClaimAt = account.lastClaimAt;
+        if (appliesTo(act.grant).includes('general')) {
+          account.lastGeneralClaimAt = account.lastClaimAt;
+          this.am.noteRoutingRefill?.(account, 'wk', account.lastClaimAt);
+        }
         if (clearsGeneralWeekly(act.grant)) account.lastFullGeneralClaimAt = account.lastClaimAt;
         // Spend it in the STORED listing too: until the next listing (≤5 min) the
         // held count, the lift and the reactive path must not see it as unspent.
@@ -400,7 +631,7 @@ export class Prober {
         this.log(`[reset-grant] ${account.name}: grant ${act.grant.id} claimed${r.alreadyUsed ? ' (already used — idempotent)' : ''}`);
         return true;
       }
-      const { tries, waitMs } = this.am.noteClaimFailure?.(account.name, act.grant.id, now)
+      const { tries, waitMs } = this.am.noteClaimFailure?.(account.name, act.grant.id, now, r?.retryAt)
         || { tries: 1, waitMs: CLAIM_BACKOFF_STEPS_MS[0] };
       this.log(`[reset-grant] ${account.name}: claim FAILED ${act.grant.id} (try ${tries}, next attempt in ${Math.round(waitMs / 60000)}min): ${r?.error}`);
       // A failed claim ENDS any cap lift (C3: "ends at once on a claim (success or failure)").
@@ -421,7 +652,8 @@ export class Prober {
   async probeOne(account) {
     // Benched duplicate: never refreshed locally (see the sweep filter in probeAll),
     // so the token is dead — a probe can only fail. Quota comes from the cloud mirror.
-    if (account.poolBenchedBy) return { ok: false, status: null, skipped: 'benched' };
+    if (account.poolBenchedBy || account.remote) return { ok: false, status: null, skipped: 'benched' };
+    if (account.quota?.probeRetryAt > this._now()) return { ok: false, status: null, skipped: 'retry-after' };
     // Subscription latched org-disabled (account-manager recordProbeError): the quota
     // endpoint 403s before answering anything, so probing is pure waste until the org
     // accepts OAuth again. Skipping also stops the every-60s hammer that ran 700+ times
@@ -431,12 +663,8 @@ export class Prober {
     // subscription until manual re-auth. Recheck it at a low cadence: a 200 clears the
     // latch (applyUsageData), another org-403 keeps it benched.
     if (account.subscriptionGone) {
-      // A latch set outside recordProbeError (state restore, tests, older builds) has no
-      // stamp: treat NOW as the latch moment so the first recheck waits a full window.
-      if (!account._subRecheckAt) account._subRecheckAt = Date.now();
-      const since = Date.now() - account._subRecheckAt;
-      if (since < SUB_RECHECK_MS) return { ok: false, status: 403 };
-      account._subRecheckAt = Date.now();
+      if (this._subscriptionRecheckAt(account) > this._now()) return { ok: false, status: 403 };
+      account._subRecheckAt = this._now();
       account._subRecheck = true;
     }
     try {
@@ -470,6 +698,13 @@ export class Prober {
               account._grantsListedAt = nowMs;
               this.am.applyResetGrants(account.index, listing);
               this._logGrantListingTransition(account, listing);
+              // This listing and the usage read below hit the same endpoint.
+              if (listing.status === 429 && listing.retryAt > this._now()) {
+                (account.quota ||= {}).probeRetryAt = listing.retryAt;
+                this.am.recordProbeError?.(account.index, listing.error, 429);
+                try { await this._rescueHeldWall(account); } catch { /* the retry deadline still applies */ }
+                return { ok: false, status: 429 };
+              }
             }
           }
           // C1: decide AFTER this sweep's usage probe (below), never before it —
@@ -502,10 +737,14 @@ export class Prober {
       }
       if (usage == null || usage.error) { // timed out / HTTP error (e.g. 429) / fetch failure
         const e = usage == null ? 'probe timed out' : usage.error;
+        if (usage?.status === 429 && Number.isFinite(usage.retryAt) && usage.retryAt > this._now()) {
+          (account.quota ||= {}).probeRetryAt = usage.retryAt;
+        }
         this.am.recordProbeError?.(account.index, e, usage?.status ?? null);
         await this._rescueHeldWall(account);   // red-team r2 #1: a held wall must not strand
         return { ok: false, status: usage?.status ?? null };
       }
+      if (account.quota?.probeRetryAt) account.quota.probeRetryAt = null;
       this.am.applyUsageData(account.index, usage, { sentAt: probeSentAt }); // clears the error + stamps freshness
       // C1: decide the claim on the reading JUST stored (this sweep's probe), on
       // the listing stored this same sweep — never on a pre-probe reading.
@@ -580,11 +819,15 @@ export class Prober {
    *  A still-roomy pool keeps holding; a refill that moved past 24h (or a dying
    *  grant) makes wallClaimHeld itself release. Never claims a wall nobody held.
    *  General weekly wall only (red-team r3): no model wall is ever held. */
-  async _rescueHeldWall(account) {
-    if (!this.am.isHoldingWall?.(account)) return;   // never a wall nobody held
+  async _rescueHeldWall(account, { refreshToken = false } = {}) {
+    if (this._stopping || this.am.writerLease === false || !this.am.isHoldingWall?.(account)) return;   // never a wall nobody held
     // A listing-side cooldown is a server instruction the reactive route doesn't read.
     const cd = account.resetGrants?.cooldownUntil;
     if (cd != null && cd > Date.now()) return;
+    if (refreshToken) {
+      if (!await this.am.ensureTokenFresh(account.index)) return;
+      if (this._stopping || this.am.writerLease === false || this.am.accounts[account.index] !== account) return;
+    }
     await this.am.tryReactiveClaim(account, { kind: 'weekly' });
   }
 
@@ -598,3 +841,5 @@ export class Prober {
     ]);
   }
 }
+import { fetchCodexUsage } from './codex-usage.js';
+import { listNativeCodexModels } from './codex-native.js';

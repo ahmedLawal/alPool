@@ -143,14 +143,16 @@ test('both settings render together on one account', () => {
 
 // ── staleness says WHAT HAPPENS NEXT (owner, 2026-08-27) ─────────────────────
 
-test('an in-flight sweep reads "refreshing now", not a countdown', () => {
+test('only the account whose probe is in flight reads "refreshing now"', () => {
   const am = oauthAM();
   am.quotaProbeIntervalMs = 60_000;
   am.accounts[0].quota.unified5h = 0.4;
   am.accounts[0].quota.lastProbeOkAt = Date.now() - 5 * 60_000;
   am.quotaProbeSweeping = true;                       // the prober publishes this
-  const line = strip(new TUI({ accountManager: am })._renderAcct(0, 11, true));
-  assert.match(line, /refreshing now/, 'a running sweep is the answer to "what next"');
+  const tui = new TUI({ accountManager: am });
+  assert.doesNotMatch(strip(tui._renderAcct(0, 11, true)), /refreshing now/);
+  am.accounts[0].quota.probeChecking = true;
+  assert.match(strip(tui._renderAcct(0, 11, true)), /refreshing now/);
 });
 
 test('a quiet prober names the concrete next refresh time', () => {
@@ -163,6 +165,20 @@ test('a quiet prober names the concrete next refresh time', () => {
   const line = strip(new TUI({ accountManager: am })._renderAcct(0, 11, true));
   assert.match(line, /refreshing in 45s/, 'a time the user can wait out');
   assert.doesNotMatch(line, /stale/, 'never the old bare jargon');
+});
+
+test('right after a restart a row with no timing says its next check is on the next sweep, not a fixed interval', () => {
+  const am = oauthAM();
+  am.quotaProbeIntervalMs = 30 * 60_000;
+  am.accounts[0].quota.unified5h = 0.4;
+  am.accounts[0].quota.unified7d = 1;                  // a full week: the row carries the probe-age echo
+  am.accounts[0].quota.unified7dReset = Date.now() + 3 * DAY;
+  am.accounts[0].quota.lastProbeOkAt = Date.now() - 5 * 60_000;
+  am.quotaProbeSweeping = false;
+  am.quotaProbeNextSweepAt = null;
+  const line = strip(new TUI({ accountManager: am })._renderAcct(0, 11, true));
+  assert.match(line, /quota \d+m old · refreshing on the next sweep/);
+  assert.doesNotMatch(line, /every/, 'a daily-cadence account is not refreshed every interval');
 });
 
 test('the age is a real elapsed reading, not a fixed string', () => {
@@ -482,12 +498,12 @@ test('the column header sits exactly over the Account/Provider/Status/Quota colu
   const hdr = strip(__tuiTest.acctHeader(100));
   const row = strip(tui._renderAcct(0, 11, true));
   assert.equal(hdr.indexOf('Account'), 4, 'Account over the name column');
-  assert.equal(hdr.indexOf('Where'), 25, 'Where (Local/Cloud) right after the 20-wide Account col');
+  assert.equal(hdr.indexOf('Where'), 34, 'Where after Account and Cache 3h');
   assert.equal(hdr.indexOf('Where'), row.indexOf('Local'), 'Where header over the Local/Cloud cell');
-  assert.equal(hdr.indexOf('Provider'), 31, 'Provider over the provider column (after Where)');
-  assert.equal(hdr.indexOf('Status'), 41, 'Status over the status column');
-  assert.equal(hdr.indexOf('MRst'), 55, 'MRst (model resets) right after the 13-wide Status col');
-  assert.equal(hdr.indexOf('ARst'), 67, 'ARst (account resets) right after the 11-wide MRst col');
+  assert.equal(hdr.indexOf('Provider'), 40, 'Provider over the provider column (after Where)');
+  assert.equal(hdr.indexOf('Status'), 50, 'Status over the status column');
+  assert.equal(hdr.indexOf('MRst'), 64, 'MRst (model resets) right after the 13-wide Status col');
+  assert.equal(hdr.indexOf('ARst'), 76, 'ARst (account resets) right after the 11-wide MRst col');
   // Both reset cells sit exactly under their headers: the model cell is '-' (none),
   // the account cell is '0'.
   assert.equal(row.slice(hdr.indexOf('MRst'), hdr.indexOf('MRst') + 1), '-', 'MRst cell under its header');

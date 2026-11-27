@@ -1,5 +1,14 @@
+import { RoutingServiceAnalytics } from './routing-service-analytics.js';
+import { RoutingCapacityAnalytics, capacityKpiWindow } from './routing-capacity-analytics.js';
+import { buildRoutingReport } from './routing-report.js';
+import { combineCacheWindows, readCacheSnapshot } from './account-cache.js';
+import { refreshOpenAIToken } from './openai-login.js';
+import { isClaudeOAuthAccount, rememberNativeRefresh } from './account-config.js';
+import { nativeCodexOwnerIdentity, refreshNativeCodexToken } from './codex-native.js';
+import { codexModelFor } from './codex-model-routing.js';
+import { parseCodexActiveLimit, parseCodexQuota } from './codex-quota.js';
 import { refreshAccessToken, isTokenExpiringSoon, modelFamily, tokenFingerprint, sameUser, sameAccountIdentity } from './oauth.js';
-import { computeDuplicates, credentialFp, accountIdentity, remoteAccountIdentity } from './pool-link.js';
+import { computeDuplicates, credentialFp, accountIdentity, remoteAccountIdentity, STATUS_STALE_DOWN_MS } from './pool-link.js';
 import { appendEventLog } from './event-log.js';
 import { hourFloor } from './outside-usage.js';
 import { CapacityLedger, TANK_MIN_UTIL, mergeCycles, tankStatsFromCycles } from './capacity-ledger.js';
@@ -8,7 +17,7 @@ import { appliesTo, clearsGeneralWeekly, forgetClaimOrg } from './claude-reset-g
 import { POLICY, CLAUDE_WALL_WEEKLY, probeSentAt, wallClaimHeld, HOLD_POOL_HAS_ROOM } from './reset-policy.js';
 import {
   LISTING_FRESH_MS, LIFT_GRACE_MS, CLAIM_STALE_LISTING_MAX_MS, CLAIM_BACKOFF_STEPS_MS,
-  CLAIM_BACKOFF_CAP_MS, REACTIVE_CLAIM_TIMEOUT_MS, CLAIM_FRESH_MS,
+  CLAIM_BACKOFF_CAP_MS, MAX_QUOTA_RETRY_MS, REACTIVE_CLAIM_TIMEOUT_MS, CLAIM_FRESH_MS,
 } from './reset-timing.js';
 
 // Review r2 A: consecutive request-scoped faults before they count against the account.
@@ -406,6 +415,12 @@ const PEAK_TIER_STRIDE = 1_000_000;
 const _pressureCache = new WeakMap();
 const FIVE_HOUR_MS = 5 * 60 * 60 * 1000;
 
+// Older snapshots can contain an uncapped provider deadline. Save the bounded
+// absolute time on the next state write so future workers keep the same deadline.
+function restoredProbeRetryAt(deadline, now = Date.now()) {
+  return Number.isSafeInteger(deadline) && deadline > now ? Math.min(deadline, now + MAX_QUOTA_RETRY_MS) : null;
+}
+
 // Quota fields that survive a restart: utilization levels and their reset
 // windows, learned passively from upstream responses. Transient/derived state
 // (probing, requalify, rateLimitedUntil) and credentials are intentionally
@@ -419,7 +434,8 @@ const PERSISTED_QUOTA_FIELDS = [
   // drops until the next probe sweep re-learns it. The probe still rewrites it on
   // every successful sweep, so a plan change heals on the same cadence.
   'weeklyAbsent', 'capSpanSes', 'capSpanWk', 'providerSes', 'providerSesReset', 'providerWk', 'providerWkReset',
-  'providerQuotaSource', 'lastProbeOkAt', 'noPlan',
+  'providerQuotaSource', 'lastProbeOkAt', 'probeRetryAt', 'noPlan', 'codexModels', 'codexCatalogEtag', 'codexCatalogVersion',
+  'codexCatalogCheckedAt', 'codexResetCredits', 'codexLimitByModel', 'codexScopedFiveHour', 'codexSharedFiveHourVerified', 'codexFiveHourAbsent', 'codexWeeklyReadingAt',
 ];
 
 /** The sticky busy-wait budget actually in force, and where it comes from — ONE resolver
@@ -443,7 +459,19 @@ const efficiencyWindowMs = (windowKey) => (windowKey === 'last1h' ? 60 * 60_000 
 function emptyEfficiency() {
   return { served: 0, in: 0, out: 0, cr: 0, cc: 0, moved: 0, movedSame: 0, movedCross: 0,
     movedByCause: { busy: 0, wall: 0, balance: 0, link: 0, other: 0 },
+    movedByWhy: { outscored: 0, holdCeiling: 0, released: 0, other: 0 },
     newConversation: 0, bounced: 0, refused: 0, waited: 0, waitMs: 0, waitThenMoved: 0, e2e: [] };
+}
+/** Bucket key for the 24h cache rollup: the ISO UTC hour ('YYYY-MM-DDTHH'). */
+const efficiencyHourKey = (now) => new Date(now).toISOString().slice(0, 13);
+/** Classify a move-reason string (from `_moveReason`, or `movedWhy` on the outcome)
+ *  into the coarse dashboard families the Moves line shows. */
+function moveWhyFamily(why) {
+  if (!why) return 'other';
+  if (why.startsWith('outscored')) return 'outscored';
+  if (why.includes('hold-ceiling')) return 'holdCeiling';
+  if (why.startsWith('released:')) return 'released';
+  return 'other';
 }
 /** Add one exported/summarized efficiency block into an accumulator (missing fields = 0).
  *  Old blocks without movedSame/movedCross keep their moved total (shown as same-family
@@ -455,6 +483,7 @@ function addEfficiency(acc, e) {
   }
   if (!hasSplit) acc.movedSame += Number(e.moved) || 0;
   for (const c of Object.keys(acc.movedByCause)) acc.movedByCause[c] += Number(e.movedByCause?.[c]) || 0;
+  for (const w of Object.keys(acc.movedByWhy)) acc.movedByWhy[w] += Number(e.movedByWhy?.[w]) || 0;
   // Latency samples exist for this pool's own rows only (percentiles do not add).
   if (Array.isArray(e.e2e)) acc.e2e.push(...e.e2e);
 }
@@ -503,7 +532,7 @@ function lruSet(map, key, value) {
 }
 /** An Anthropic account with its own prompt cache (allow-list: a provider or legacy
  *  pool row can forward to GLM, so "not a provider" is not proof of a Claude cache). */
-const isClaudeAccount = (a) => a?.type === 'oauth' || a?.type === 'apikey';
+const isClaudeAccount = (a) => (a?.type === 'oauth' || a?.type === 'apikey') && a.provider !== 'codex';
 // Providers whose prompt cache is shared by every account of that provider, so a
 // conversation warm on one row is warm on all of them. Measured 2026-11-16 (Mac pool,
 // 4.9h): z.ai GLM->GLM hops re-wrote ~150-2.6k tokens vs ~190k per GLM->Claude hop.
@@ -525,6 +554,10 @@ const COLD_HOLD_MIN_BYTES = 150_000;
  *  family — z.ai's cache is shared across that provider's accounts, so a zai→zai hop
  *  re-writes ~nothing while a Claude↔provider hop re-writes the whole prompt. */
 const accountFamily = (a) => (isClaudeAccount(a) ? 'claude' : String(a?.provider || 'provider'));
+const cacheProvider = account => isClaudeAccount(account) ? 'claude' : account.provider === 'zai' ? 'glm' : account.provider;
+const cacheOwnerKey = account => JSON.stringify([cacheProvider(account),
+  nativeCodexOwnerIdentity(account) || accountIdentity(account) || (account.type === 'apikey' && credentialFp(account.credential)) || account.name]);
+const efficiencyProvider = account => isClaudeAccount(account) ? 'claude' : account.provider === 'codex' ? 'codex' : 'glm';
 const IDENTITY_WINDOW_MS = 15 * 60_000;
 const IDENTITY_MAX_SAMPLES = 4000;
 const IDENTITY_MIN_PER_SESSION = 8;
@@ -593,7 +626,9 @@ const PLAN_CADENCE_MONTHS = { monthly: 1, quarterly: 3, annual: 12, annually: 12
  *  never a guessed value. billingMonths defaults from the cadence word. */
 export function sanitizePlan(plan) {
   if (!plan || typeof plan !== 'object') return null;
-  const priceUsd = Number(plan.priceUsd);
+  const rawPrice = plan.priceUsd;
+  const priceUsd = typeof rawPrice === 'number' || (typeof rawPrice === 'string' && rawPrice.trim())
+    ? Number(rawPrice) : NaN;
   const cadence = typeof plan.cadence === 'string' ? plan.cadence.toLowerCase() : null;
   let billingMonths = Number(plan.billingMonths);
   if (!(billingMonths > 0)) billingMonths = PLAN_CADENCE_MONTHS[cadence] || NaN;
@@ -719,6 +754,41 @@ export function normalizeRemoteResets(ra) {
   return out;
 }
 
+// Before meter provenance was persisted a shared 5h reading could be genuine
+// or copied from a named meter. Preserve its protection only until the stated
+// reset or an authoritative replacement. Never resurrect an unbounded reading.
+function expireLegacyCodexSession(q, now) {
+  if (!q.codexSharedFiveHourVerified && !(Number.isFinite(q.unified5hReset) && q.unified5hReset > now)) {
+    q.unified5h = q.unified5hReset = null;
+  }
+}
+
+function mergeScopedReadings(previous, readings) {
+  const now = Date.now();
+  const fresh = {};
+  for (const [fam, e] of Object.entries(readings)) {
+    if (!e) continue;
+    fresh[fam] = {
+      utilization: e.utilization != null ? clamp01(e.utilization) : null,
+      resetAt: e.resetAt != null ? e.resetAt : null,
+      severity: e.severity || null,
+      isActive: e.isActive !== false,
+      ...(e.reactive === true ? { reactive: true } : {}),
+    };
+  }
+  for (const [fam, pe] of Object.entries(previous || {})) {
+    if (!pe || !pe.reactive || pe.resetAt == null || pe.resetAt <= now) continue;
+    const f = fresh[fam];
+    // Probe absent, null, or LOWER than the reactive bench → keep the bench.
+    // Probe CONFIRMS >= the reactive level → take the fresh reading (still >=
+    // threshold, so still exhausted; no stickiness needed).
+    if (!f || f.utilization == null || f.utilization < (pe.utilization ?? 0)) {
+      fresh[fam] = { ...pe };
+    }
+  }
+  return fresh;
+}
+
 export class AccountManager {
   constructor(accounts, switchThreshold = 0.90, schedulerOptions = {}, dependencies = {}) {
     this.scheduler = { ...DEFAULT_SCHEDULER, ...schedulerOptions };
@@ -737,9 +807,12 @@ export class AccountManager {
       else this.scheduler.routingMode = 'sticky';
     }
     this._refreshAccessToken = dependencies.refreshAccessToken || refreshAccessToken;
+    this._refreshOpenAIToken = dependencies.refreshOpenAIToken || refreshOpenAIToken;
+    this._refreshNativeCodexToken = dependencies.refreshNativeCodexToken || refreshNativeCodexToken;
     // Named-caller request attribution (team pools): callerName → requests served.
     // Server-side (not TUI-side) so headless pools feed the web screen too.
     this.callerCounts = new Map();
+    this.recentMessageRoutes = new Map();
     // Per-person usage analytics (owner 2026-10-29; red-team verdict: persisted
     // buckets, requests AND tokens, never the rotating event log). caller -> {
     //   hours: { 'YYYY-MM-DDTHH' UTC: {req, tok} } (rolling 48)
@@ -750,6 +823,7 @@ export class AccountManager {
     this.callerStats = new Map();
     // Team-pool links (owner D8): remote pools as accounts + duplicate benching.
     this.poolLinks = [];
+    this._remoteProviderCache = new Map();
     this._remoteIdentities = new Map();
     this._benchedByPool = [];
     this.poolUpSince = Date.now();
@@ -760,6 +834,11 @@ export class AccountManager {
       provider: acct.provider || (acct.type === 'provider' ? 'provider' : 'anthropic'),
       accountUuid: acct.accountUuid || null,
       organizationUuid: acct.organizationUuid || null,
+      oauthClientId: acct.oauthClientId || null,
+      codexAuth: acct.codexAuth || null,
+      codexAccountId: acct.codexAccountId || null,
+      codexModels: acct.codexModels || null,
+      autoRedeemReset: acct.autoRedeemReset,
       credential: acct.accessToken || acct.authToken || acct.apiKey,
       upstream: acct.upstream || null,
       authHeader: acct.authHeader || null,
@@ -833,6 +912,10 @@ export class AccountManager {
     // Bounded LRU — oldest conversations drop first; a dropped entry only means the
     // next turn is balanced fresh.
     this.conversationLastAccount = new Map();
+    this.conversationProvider = new Map();
+    this.pendingSessionProviders = new Map();
+    this.sessionProviderDrain = false;
+    this.nativeCodexConversationOwners = new Map();
     // When that account last SERVED the conversation (first real upstream byte) —
     // holdsWarmConversation reads it. Same LRU bound, in-memory like the map above.
     this.conversationLastServedAt = new Map();
@@ -858,6 +941,12 @@ export class AccountManager {
     // CAPACITY LEDGER (2026-08-22): observed tokens per completed window cycle, so
     // "true capacity" is comparable across providers. Restored from state on boot.
     this.capacity = new CapacityLedger();
+    this.routingService = new RoutingServiceAnalytics();
+    this.placementCounts = { since: Date.now(), observed: 0, comparable: 0, disagreed: 0, successful: 0, failed: 0 };
+    this.placementTanks = new WeakMap();
+    this.routingCapacity = new RoutingCapacityAnalytics({
+      demandBetween: (start, end) => this.routingService.demandBetween(start, end),
+    });
     this.sessionPolicies = new Map();
     this.upstreamThrottle = {
       until: null,
@@ -896,9 +985,9 @@ export class AccountManager {
    * Get the best available account, rotating if the current one is near quota.
    * Returns null if all accounts are exhausted.
    */
-  getActiveAccount(requestInfo = {}, excludedIndexes = new Set()) {
+  getActiveAccount(requestInfo = {}, excludedIndexes = new Set(), placement = null) {
     this.refreshExpiredQuotas();
-    return this._selectNext(requestInfo, excludedIndexes, requestInfo.now);
+    return this._selectNext(requestInfo, excludedIndexes, requestInfo.now, placement);
   }
 
   nextRetryForRequest(requestInfo = {}, excludedIndexes = new Set(), now = Date.now()) {
@@ -970,7 +1059,7 @@ export class AccountManager {
       // finite hold. It must NEVER contribute the WEEKLY reset (days) — that is the
       // multi-day-hang the bounded path fences off; see the !fairnessOnlyBlock
       // guards on the weekly branches below.
-      if (!fairnessOnlyBlock && this._isAvailable(account, { allowWeeklyReserve: true, model: requestInfo.model, now })) {
+      if (!fairnessOnlyBlock && this._isAvailable(account, { allowWeeklyReserve: true, model: this._availabilityModel(account, requestInfo), now })) {
         return {
           available: true,
           retryAfterMs: 0,
@@ -979,15 +1068,15 @@ export class AccountManager {
           matchingRoutes,
         };
       }
-      if (fairnessOnlyBlock && this._isAvailable(account, { allowWeeklyReserve: true, allowWeeklyCritical: true, model: requestInfo.model, now })) {
+      if (fairnessOnlyBlock && this._isAvailable(account, { allowWeeklyReserve: true, allowWeeklyCritical: true, model: this._availabilityModel(account, requestInfo), now })) {
         soonestBoundedHold = Math.min(soonestBoundedHold, BOUNDED_REPOLL_HOLD_MS);
         if (!boundedHoldCause) boundedHoldCause = 'queued_behind_fairness';
         continue;
       }
 
-      const retry = this._retryInfo(account, requestInfo.model, now);
+      const retry = this._retryInfo(account, this._availabilityModel(account, requestInfo), now);
       note(retry.cause);
-      if (!fairnessOnlyBlock && retry.weeklyCritical && this._isAvailable(account, { allowWeeklyReserve: true, allowWeeklyCritical: true, model: requestInfo.model })) {
+      if (!fairnessOnlyBlock && retry.weeklyCritical && this._isAvailable(account, { allowWeeklyReserve: true, allowWeeklyCritical: true, model: this._availabilityModel(account, requestInfo) })) {
         return {
           available: true,
           retryAfterMs: 0,
@@ -1107,7 +1196,7 @@ export class AccountManager {
       // (_selectNext's coolBest), matching what the acquire path would actually do.
       if (this._recentlyRefusedBusy(account, now)
         && (!this._holdsRequest(account, requestInfo) || requestInfo._busyExcluded?.has(account.name))) return false;
-      return this._isAvailable(account, { ...options, model: requestInfo.model, now });
+      return this._isAvailable(account, { ...options, model: this._availabilityModel(account, requestInfo), now });
     }));
   }
 
@@ -1133,14 +1222,31 @@ export class AccountManager {
       ? this._sessionBinding(requestInfo.sessionKey)?.currentName
       : null;
     requestInfo.returnedHome = null;   // set by the selection loop when it sends the turn home
-    const account = this.getActiveAccount(requestInfo, excludedIndexes);
+    const key = this._affinityKey(requestInfo);
+    // Compaction can replace the prompt-derived affinity key. Claude Code's
+    // caller-scoped thread still identifies a previously served conversation.
+    const knownThread = requestInfo.clientThreadId && this.conversationProvider.has(this._providerConversationKey(requestInfo));
+    const placement = key && !knownThread && (!requestInfo.nativeCodexClient || requestInfo.identifiedSession) && !prevCurrentName && !this.conversationLastAccount.has(key) && !excludedIndexes.size
+      && !requestInfo.nativeCodexOwner && !requestInfo.pinnedAccountName && !requestInfo.pinAccount
+      && !requestInfo.retrySameAccountName && !requestInfo.isCountTokens && !requestInfo._placementCompared
+      ? { candidates: [] } : null;
+    const account = this.getActiveAccount(requestInfo, excludedIndexes, placement);
     // The D3 retry-same hint is good for exactly ONE acquire, honored or not — a stale
     // hint would pull a later failover hop back onto the account it just left.
     requestInfo.retrySameAccountName = null;
     if (!account) return null;
+    let comparison = null;
+    if (placement && placement.candidates.length) {
+      requestInfo._placementCompared = true;
+      try {
+        comparison = this._comparePlacement(account, placement.candidates, requestInfo, requestInfo.now ?? Date.now());
+      } catch {
+        this._notePlacementFault();
+      }
+    }
 
     const weight = Math.max(1, Number(requestInfo.weight) || 1);
-    const upstreamThrottleProbe = account.type !== 'provider' && !account.remote && this._claimUpstreamThrottleProbe();
+    const upstreamThrottleProbe = isClaudeAccount(account) && !account.remote && this._claimUpstreamThrottleProbe();
     if (requestInfo.sessionKey) {
       // Same clock the selection above used, so the peak-failover guard can never
       // disagree with the peak tier that caused the move (defaults to real time).
@@ -1156,7 +1262,7 @@ export class AccountManager {
     const migratedFromName = (prevCurrentName && account.name !== prevCurrentName) ? prevCurrentName : null;
     const returnedHome = requestInfo.returnedHome?.name === account.name;
     const returnedHomeSwitched = returnedHome && requestInfo.returnedHome.switched === true;
-    return { account, weight, startedAt: Date.now(), upstreamThrottleProbe, migratedFromName, returnedHome, returnedHomeSwitched, requestInfo };
+    return { account, weight, comparison, startedAt: Date.now(), upstreamThrottleProbe, migratedFromName, returnedHome, returnedHomeSwitched, requestInfo };
   }
 
   /** Fail-safe: snap a session's binding back to the pre-migration issuing account
@@ -1256,6 +1362,34 @@ export class AccountManager {
     }]));
   }
 
+  /** 24h efficiency rollup across restarts: per-account hourly buckets (pruned on
+   *  export, so state.json never grows). Restore is additive into whatever buckets
+   *  the running pool already has (a seamless reload folds the same events once). */
+  exportEfficiencyHours() {
+    const out = {};
+    for (const a of this.accounts) {
+      if (!a.efficiencyHours || !Object.keys(a.efficiencyHours).length) continue;
+      out[a.name] = a.efficiencyHours;
+    }
+    return Object.keys(out).length ? out : null;
+  }
+
+  restoreEfficiencyHours(saved) {
+    if (!saved || typeof saved !== 'object') return;
+    const now = Date.now();
+    for (const [name, hours] of Object.entries(saved)) {
+      if (!hours || typeof hours !== 'object') continue;
+      const a = this.accounts.find(x => x.name === name);
+      if (!a) continue;
+      a.efficiencyHours ||= {};
+      for (const [k, b] of Object.entries(hours)) {
+        if (Date.parse(k + ':00:00Z') <= now - 24 * 3600_000) continue;
+        const dst = a.efficiencyHours[k] ||= { served: 0, in: 0, out: 0, cr: 0, cc: 0, bounced: 0, movedCross: 0, movedSame: 0 };
+        for (const f of ['served', 'in', 'out', 'cr', 'cc', 'bounced', 'movedCross', 'movedSame']) dst[f] += Number(b[f]) || 0;
+      }
+    }
+  }
+
   /** SC22 windows: rolling 24h (from hourly buckets), 7d/30d + prior (daily). */
   callerWindowStats() {
     const now = Date.now();
@@ -1304,6 +1438,20 @@ export class AccountManager {
    */
   releaseAccount(lease, outcome = {}) {
     if (!lease?.account) return;
+    this.settleSessionProviderAttempt(lease);
+    if (lease.comparison) {
+      const { alternative } = lease.comparison;
+      lease.comparison = null;
+      try {
+        const trace = lease.requestInfo?._service;
+        const completed = (!trace || trace.terminal === 'completed') && outcome.success
+          && outcome.status >= 200 && outcome.status < 300 && !outcome.error && !outcome.refusal && !outcome.bounced && !outcome.linkFault;
+        this.placementCounts[completed ? 'successful' : 'failed']++;
+        if (completed && alternative?.owner) this.routingCapacity.noteAlternative(alternative);
+      } catch {
+        this._notePlacementFault();
+      }
+    }
     const account = lease.account;
 
     const depthBefore = account.activeWeight;
@@ -1442,12 +1590,19 @@ export class AccountManager {
           && this._outcomeMoveCross(outcome, lease, account)),
       newConversation: Boolean(outcome.newConversation),
       moveCause: outcome.moveCause || null,
+      // The `conversation moved:` line's why=, bucketed (outscored / holdCeiling /
+      // released / other) — the Moves screen line shows these families. Older events
+      // and outcome-passed moves without a reason stay null (shown as 'other').
+      movedWhy: outcome.movedWhy ? moveWhyFamily(outcome.movedWhy) : null,
       busyWaitMs: outcome.busyWaitMs || 0,
       e2eFirstByteMs: Number.isFinite(outcome.e2eFirstByteMs) ? outcome.e2eFirstByteMs : null,
       refusal: outcome.refusal || null,
       // _efficiencyAcc skips these: a count_tokens call is not a conversation turn.
       countTokens: Boolean(outcome.countTokens),
     });
+    // 24h rollup: same event, folded into the hourly bucket (survives restarts).
+    const ev = account.loadEvents[account.loadEvents.length - 1];
+    if (ev) this._bumpEfficiencyHour(account, ev);
     this._pruneLoadEvents(account, now);
   }
 
@@ -1534,6 +1689,7 @@ export class AccountManager {
       moved,
       movedSame, movedCross,
       moveCause: moved ? (ri._moveCause || (ri._hop > 0 ? 'other' : 'balance')) : null,
+      movedWhy: moved ? (ri._moveWhy || null) : null,
       newConversation: !pinned && Boolean(ri._newConversation) && ri._notedServed === account.name,
 
       busyWaitMs: ri._busyWaitMs || 0,
@@ -1544,7 +1700,7 @@ export class AccountManager {
   /** Cache / move / bounce figures for one account over a window (getStatus + TUI only —
    *  never on the scoring path). Additive sums plus derived hit share. */
   _efficiencySummary(account, windowMs, now = Date.now()) {
-    return finishEfficiency(this._efficiencyAcc(account, windowMs, now), isClaudeAccount(account) ? 'claude' : 'glm');
+    return finishEfficiency(this._efficiencyAcc(account, windowMs, now), efficiencyProvider(account));
   }
 
   _efficiencyAcc(account, windowMs, now = Date.now()) {
@@ -1568,6 +1724,14 @@ export class AccountManager {
         else out.movedSame++;   // legacy events (no split) default to the cheap side
         const c = Object.hasOwn(out.movedByCause, e.moveCause) ? e.moveCause : 'other';
         out.movedByCause[c]++;
+        // The why families (outscored / holdCeiling / released) describe the WARM
+        // HOLD letting a same-family sibling win — counted there only, so the
+        // Moves line's "same N (why …)" parenthetical attributes cleanly. A cross
+        // move's story is the cross count itself.
+        if (!e.movedCross) {
+          const w = Object.hasOwn(out.movedByWhy, e.movedWhy) ? e.movedWhy : 'other';
+          out.movedByWhy[w]++;
+        }
         if (e.busyWaitMs > 0) out.waitThenMoved++;
       }
       if (e.newConversation) out.newConversation++;
@@ -1575,6 +1739,65 @@ export class AccountManager {
       if (e.e2eFirstByteMs != null) out.e2e.push(e.e2eFirstByteMs);
     }
     return out;
+  }
+
+  /** 24h cache rollup, per family, from hourly buckets (owner question 2026-11-19:
+   *  a heavy-moving 15m slice read 28% while the 24h truth was 92% — the line needs
+   *  both windows side by side). Hourly buckets survive restarts (state.json), so a
+   *  long-lived pool still shows a true 24h. Edge rows only: a mirror row's cache
+   *  comes from the serving pool's export, and exports are 15m/1h — the 24h figure
+   *  would silently cover this pool's clients alone. Callers that need the team-wide
+   *  24h sum the linked pool's own exports when it grows a last24h window. */
+  _rollup24(account, now = Date.now()) {
+    account.efficiencyHours ||= {};
+    const out = emptyEfficiency();
+    const cutoff = now - 24 * 3600_000;
+    for (const [k, b] of Object.entries(account.efficiencyHours)) {
+      const t = Date.parse(k + ':00:00Z');
+      if (!(t > cutoff)) continue;
+      out.served += b.served; out.in += b.in; out.out += b.out; out.cr += b.cr; out.cc += b.cc;
+      out.bounced += b.bounced;
+      if (b.movedCross) out.movedCross += b.movedCross;
+      if (b.movedSame) out.movedSame += b.movedSame;
+    }
+    return out;
+  }
+
+  /** Fold one load event into the account's hourly efficiency bucket (restart-safe 24h). */
+  _bumpEfficiencyHour(account, e) {
+    account.efficiencyHours ||= {};
+    const key = efficiencyHourKey(e.at);
+    const b = account.efficiencyHours[key] ||= { served: 0, in: 0, out: 0, cr: 0, cc: 0, bounced: 0, movedCross: 0, movedSame: 0 };
+    if (e.bounced) {
+      if (!e.repeatBounce) b.bounced++;
+      return;
+    }
+    if (!e.success || e.countTokens) return;
+    b.served++;
+    if (e.usage) { b.in += e.usage.in; b.out += e.usage.out; b.cr += e.usage.cr; b.cc += e.usage.cc; }
+    if (e.movedCross) b.movedCross++;
+    else if (e.moved) b.movedSame++;
+    const cutoff = e.at - 25 * 3600_000;   // 24h window + 1h slack so the prune never eats the live edge
+    for (const k of Object.keys(account.efficiencyHours)) {
+      if (Date.parse(k + ':00:00Z') < cutoff) delete account.efficiencyHours[k];
+    }
+  }
+
+  /** Cache hit by tokens, per family, over the rolling 24h (TUI Cache line's long
+   *  window). null when no prompt tokens in the window. */
+  efficiency24h(now = Date.now()) {
+    const by = { claude: emptyEfficiency(), glm: emptyEfficiency() };
+    for (const a of this.accounts) {
+      if (a.enabled === false) continue;
+      const tag = efficiencyProvider(a);
+      addEfficiency(by[tag] ||= emptyEfficiency(), this._rollup24(a, now));
+    }
+    const finish = (acc) => {
+      const prompt = acc.cr + acc.cc + acc.in;
+      return { served: acc.served, hit: prompt > 0 ? acc.cr / prompt : null };
+    };
+    return { claude: finish(by.claude), glm: finish(by.glm),
+      ...(by.codex ? { codex: finish(by.codex) } : {}) };
   }
 
   /** One cloud MIRROR row's figures, each field taken from the only pool that can know it
@@ -1599,8 +1822,10 @@ export class AccountManager {
     acc.movedSame = (expSplit ? Number(exp.movedSame) || 0 : Number(exp.moved) || 0) + edge.movedSame;
     acc.movedCross = (expSplit ? Number(exp.movedCross) || 0 : 0) + edge.movedCross;
     for (const k of EDGE_EFFICIENCY_FIELDS) acc[k] = (Number(exp[k]) || 0) + edge[k];
-    for (const c of Object.keys(acc.movedByCause)) {
-      acc.movedByCause[c] = (Number(exp.movedByCause?.[c]) || 0) + edge.movedByCause[c];
+    for (const field of ['movedByCause', 'movedByWhy']) {
+      for (const key of Object.keys(acc[field])) {
+        acc[field][key] = (Number(exp[field]?.[key]) || 0) + edge[field][key];
+      }
     }
     acc.e2e = edge.e2e;
     return acc;
@@ -1611,7 +1836,7 @@ export class AccountManager {
   rowEfficiencySummary(account, windowKey = 'last15m', now = Date.now()) {
     const windowMs = efficiencyWindowMs(windowKey);
     const acc = account.remote ? this._mirrorEfficiencyAcc(account, windowKey, windowMs, now) : this._efficiencyAcc(account, windowMs, now);
-    return finishEfficiency(acc, isClaudeAccount(account) ? 'claude' : 'glm');
+    return finishEfficiency(acc, efficiencyProvider(account));
   }
 
   /** Overall efficiency, per provider, for the TUI / `maxpool status`: this pool's own
@@ -1621,15 +1846,18 @@ export class AccountManager {
    *  an edge busy wait shows up in p95. */
   efficiencyOverall(windowKey = 'last15m', now = Date.now(), { mirrors = true } = {}) {
     const windowMs = efficiencyWindowMs(windowKey);
-    const by = { claude: emptyEfficiency(), glm: emptyEfficiency() };
+    const by = { claude: emptyEfficiency(), glm: emptyEfficiency(), codex: emptyEfficiency() };
+    let hasCodex = false;
     for (const a of this.accounts) {
       if (a.enabled === false || (a.remote && !mirrors)) continue;
-      const tag = isClaudeAccount(a) ? 'claude' : 'glm';
+      const tag = efficiencyProvider(a);
+      if (tag === 'codex') hasCodex = true;
       const e = a.remote ? this._mirrorEfficiencyAcc(a, windowKey, windowMs, now) : this._efficiencyAcc(a, windowMs, now);
       addEfficiency(by[tag], e);
     }
-    const e2e = [...by.claude.e2e, ...by.glm.e2e];
+    const e2e = [...by.claude.e2e, ...by.glm.e2e, ...by.codex.e2e];
     return { claude: finishEfficiency(by.claude, 'claude'), glm: finishEfficiency(by.glm, 'glm'),
+      ...(hasCodex ? { codex: finishEfficiency(by.codex, 'codex') } : {}),
       e2eP50: pct(e2e, 0.5), e2eP95: pct(e2e, 0.95) };
   }
 
@@ -1694,20 +1922,30 @@ export class AccountManager {
   // weekly (Fable can be 100% while unified is 56%). A model-agnostic request (no
   // family) or an account with no scoped data fails OPEN (returns null), matching
   // prior behavior. Gate: is_active AND (severity critical OR util ≥ exhausted).
+  _availabilityModel(account, requestInfo) {
+    return account.provider === 'codex' ? codexModelFor(requestInfo, account) : requestInfo.model;
+  }
+
+  _quotaScope(account, model) {
+    if (!model) return null;
+    if (account.provider !== 'codex') return modelFamily(model);
+    const q = account.quota;
+    if (Object.hasOwn(q.codexLimitByModel || {}, model)) return q.codexLimitByModel[model];
+    if (Object.hasOwn(q.scopedWeekly || {}, model) || Object.hasOwn(q.codexScopedFiveHour || {}, model)) return model;
+    const resolved = codexModelFor({ model, ...(/^gpt-|^o[1-9]/i.test(model) ? { openAIModel: model } : {}) }, account);
+    return q.codexLimitByModel?.[resolved] || resolved;
+  }
+
   _scopedExhausted(account, model) {
-    const fam = modelFamily(model);
-    if (!fam) return null;
-    const e = account.quota?.scopedWeekly?.[fam];
-    if (!e || e.isActive === false) return null;
-    // Bench ONLY at genuine exhaustion (>= weeklyExhaustedThreshold). Anthropic
-    // labels a scoped weekly `severity:'critical'` well before it's actually
-    // capped (~90%), where the model still has headroom and is still served — a
-    // hard bench there strands the remainder and mislabels the account "maxed".
-    // A real scoped 429 writes utilization:1 (markRateLimited), so genuine
-    // exhaustion is still caught by the threshold. Same predicate drives the TUI
-    // `maxed` tag, so "maxed" renders iff the model is actually benched.
-    const exhausted = e.utilization != null && e.utilization >= this.scheduler.weeklyExhaustedThreshold;
-    return exhausted ? { resetAt: e.resetAt || null, family: fam } : null;
+    const family = this._quotaScope(account, model);
+    if (!family) return null;
+    const q = account.quota;
+    const weekly = q.scopedWeekly?.[family];
+    const session = q.codexScopedFiveHour?.[family];
+    const exhausted = e => e && e.isActive !== false && e.utilization >= this.scheduler.weeklyExhaustedThreshold;
+    if (exhausted(weekly)) return { resetAt: Math.max(weekly.resetAt || 0, exhausted(session) ? session.resetAt || 0 : 0) || null, family };
+    if (exhausted(session)) return { resetAt: session.resetAt || null, family, session: true };
+    return null;
   }
 
   /** Review r2 A: inside a request-scoped soft cooldown (new placements only). */
@@ -1949,7 +2187,7 @@ export class AccountManager {
   _hasAvailableProvider(requestInfo = {}, excludedIndexes = new Set()) {
     const profile = requestInfo.profile || 'claude';
     return this.accounts.some(account => {
-      if ((account.type !== 'provider' && account.type !== 'pool') || excludedIndexes.has(account.index)) return false;
+      if (isClaudeAccount(account) || excludedIndexes.has(account.index)) return false;
       if (!this._matchesRequest(account, profile, requestInfo)) return false;
       return this._isAvailable(account, { allowWeeklyReserve: true, allowWeeklyCritical: true });
     });
@@ -2124,11 +2362,11 @@ export class AccountManager {
 
     // Expire per-model weekly sub-limits on their own reset (a family whose scoped
     // window has passed is usable again for that model, independent of unified).
-    if (q.scopedWeekly && typeof q.scopedWeekly === 'object') {
-      for (const [fam, e] of Object.entries(q.scopedWeekly)) {
+    for (const [map, window] of [[q.scopedWeekly, 'weekly'], [q.codexScopedFiveHour, '5h']]) {
+      for (const [fam, e] of Object.entries(map || {})) {
         if (e && e.resetAt && now >= e.resetAt) {
-          console.log(`[alPool] Account "${account.name}" ${fam} weekly sub-limit reset`);
-          delete q.scopedWeekly[fam];
+          console.log(`[alPool] Account "${account.name}" ${fam} ${window} sub-limit reset`);
+          delete map[fam];
           changed = true;
         }
       }
@@ -2700,7 +2938,7 @@ export class AccountManager {
       if (!this._isWarming(account, now)) continue;
       if (!this._matchesRequest(account, profile, requestInfo)) continue;
       // Genuinely-healthy target only (same bar as the hot-rebalance candidate scan).
-      if (!this._isAvailable(account, { allowWeeklyReserve: false, allowWeeklyCritical: false, model: requestInfo.model, now })) continue;
+      if (!this._isAvailable(account, { allowWeeklyReserve: false, allowWeeklyCritical: false, model: this._availabilityModel(account, requestInfo), now })) continue;
       const score = this._scoreAccount(account, requestInfo, ctx);
       if (score < bestScore) {
         bestScore = score;
@@ -2741,7 +2979,7 @@ export class AccountManager {
       // would immediately be a 2x-burn destination. Peak-only ⇒ inert off-peak.
       if (this._peakTier(account, now) > 0) continue;
       // Genuinely-healthy alternatives only (normal/soft/unknown weekly + model headroom).
-      if (!this._isAvailable(account, { allowWeeklyReserve: false, allowWeeklyCritical: false, model: requestInfo.model, now })) continue;
+      if (!this._isAvailable(account, { allowWeeklyReserve: false, allowWeeklyCritical: false, model: this._availabilityModel(account, requestInfo), now })) continue;
       const score = this._scoreAccount(account, requestInfo, scoringCtx);
       if (score < bestScore) {
         bestScore = score;
@@ -2811,6 +3049,7 @@ export class AccountManager {
     // reset consistently (agreeing with _isAvailable's model gate above; the oracle
     // still returns available:true off any SIBLING account with model headroom).
     const scoped = model ? this._scopedExhausted(account, model) : null;
+    if (scoped?.session) return { cause: 'session_limit', retryAt: scoped.resetAt, queueable: Boolean(scoped.resetAt), modelScoped: true };
     if (scoped) return { cause: 'weekly_exhausted', retryAt: scoped.resetAt, queueable: false, modelScoped: true };
 
     // RAW weekly state, so the retry oracle agrees with _isAvailable's raw gate.
@@ -3012,7 +3251,7 @@ export class AccountManager {
 
   // `now` is the injected clock for every time-varying predicate on the selection
   // path (peak tier, sticky escape). Defaults to the real clock; tests pass it.
-  _selectNext(requestInfo = {}, excludedIndexes = new Set(), now = Date.now()) {
+  _selectNext(requestInfo = {}, excludedIndexes = new Set(), now = Date.now(), placement = null) {
     // Adaptive least-loaded balancing: spread requests across every healthy
     // account immediately, and let live load, quota pressure, and recent errors
     // push traffic away from weaker accounts.
@@ -3032,7 +3271,7 @@ export class AccountManager {
       const pinned = this.accounts.find(a => a.name === requestInfo.pinnedAccountName);
       if (pinned && !excludedIndexes.has(pinned.index)
         && this._matchesRequest(pinned, profile, requestInfo)
-        && this._isAvailable(pinned, { allowWeeklyReserve: true, allowWeeklyCritical: true, model: requestInfo.model, now })) {
+        && this._isAvailable(pinned, { allowWeeklyReserve: true, allowWeeklyCritical: true, model: this._availabilityModel(pinned, requestInfo), now })) {
         this.currentIndex = pinned.index;
         return pinned;
       }
@@ -3044,7 +3283,7 @@ export class AccountManager {
         { allowWeeklyReserve: true, allowWeeklyCritical: false },
         { allowWeeklyReserve: true, allowWeeklyCritical: true },
       ];
-      if (preferredPasses.some(options => this._isAvailable(preferred, { ...options, model: requestInfo.model, now }))) {
+      if (preferredPasses.some(options => this._isAvailable(preferred, { ...options, model: this._availabilityModel(preferred, requestInfo), now }))) {
         this.currentIndex = preferred.index;
         return preferred;
       }
@@ -3098,6 +3337,7 @@ export class AccountManager {
     const home = this._returnHome(requestInfo, now);
     const warmHolder = this._claudeWarmHolder(requestInfo);
     for (const weeklyOptions of weeklyPasses) {
+      if (placement) placement.candidates.length = 0;
       best = null;
       bestScore = Infinity;
       bestPriority = Infinity;
@@ -3115,7 +3355,7 @@ export class AccountManager {
         const critUnlock = weeklyOptions.allowWeeklyCritical
           ? null
           : this._criticalUnlock(account, requestInfo, excludedIndexes, null, now);
-        if (!this._isAvailable(account, { ...weeklyOptions, allowWeeklyCritical: weeklyOptions.allowWeeklyCritical || !!critUnlock, model: requestInfo.model, now })) continue;
+        if (!this._isAvailable(account, { ...weeklyOptions, allowWeeklyCritical: weeklyOptions.allowWeeklyCritical || !!critUnlock, model: this._availabilityModel(account, requestInfo), now })) continue;
 
         const priority = this._effectivePriority(account, requestInfo, now);
         const score = this._scoreAccount(account, requestInfo, scoringCtx, critUnlock);
@@ -3136,6 +3376,7 @@ export class AccountManager {
           }
           continue;
         }
+        if (placement) placement.candidates.push({ account, priority, score });
         if (priority < bestPriority || (priority === bestPriority && score < bestScore)) {
           bestPriority = priority;
           bestScore = score;
@@ -3252,6 +3493,9 @@ export class AccountManager {
           // the loop's own pick, before any return-home switch.
           let why = 'unknown';
           try { why = this._moveReason(lastName, pickedBeforeHome, requestInfo, excludedIndexes, scoringCtx, weeklyOptions, bestUnlockMap.get(pickedBeforeHome.name) || null, now); } catch (e) { why = `error:${e.message}`; }
+          // The same why= the log line prints rides the request, so the served event
+          // books it (movedWhy) and the Moves screen line can split hold reasons.
+          requestInfo._moveWhy = why;
           console.log(`[Maxpool] conversation moved: ${lastName} → ${best.name} (${requestInfo.bodyBytes ?? '?'}B) why=${why}${homeNote ? ` ${homeNote}` : ''}`);
         }
         return best;
@@ -3312,7 +3556,7 @@ export class AccountManager {
     if (!account) return null;
     if (excludedIndexes.has(account.index)) return null;
     if (!this._matchesRequest(account, profile, requestInfo)) return null;
-    if (!this._isAvailable(account, { ...options, model: requestInfo.model })) return null;
+    if (!this._isAvailable(account, { ...options, model: this._availabilityModel(account, requestInfo) })) return null;
     return account;
   }
 
@@ -3384,7 +3628,7 @@ export class AccountManager {
       if (excludedIndexes.has(account.index)) return false;
       if (!this._matchesRequest(account, profile, requestInfo)) return false;
       const priority = this._priority(account);
-      return priority < boundPriority && this._isAvailable(account, { allowWeeklyReserve: true, model: requestInfo.model });
+      return priority < boundPriority && this._isAvailable(account, { allowWeeklyReserve: true, model: this._availabilityModel(account, requestInfo) });
     });
   }
 
@@ -3424,7 +3668,10 @@ export class AccountManager {
     // CAPACITY LEDGER: a cycle that spent part of its life DISABLED did not get the
     // chance to deliver its true capacity, so it is not a capacity observation —
     // flag it partial (shown, excluded from the averages).
-    if (!enabled && account.enabled) this.capacity.markPartial(account.name, { disabled: true });
+    if (!enabled && account.enabled) {
+      this.capacity.markPartial(account.name, { disabled: true });
+      if (!account.remote) this.routingCapacity.markUnavailable(this._localCacheKeys(account)[0]);
+    }
     account.enabled = Boolean(enabled);
     if (!enabled && account.name === this.preferredAccountName) {
       this.setRoutingMode('automatic');
@@ -3542,7 +3789,7 @@ export class AccountManager {
       // queue-fairness gate (that alone 503'd every pinned Claude request). The
       // upstream throttle STAYS: it describes this pool's real egress to Anthropic.
       if (!this._isRequestCompatible(account, profile, requestInfo)) return false;
-      if (account.type !== 'provider' && this._isUpstreamThrottleBlocking()) {
+      if (isClaudeAccount(account) && this._isUpstreamThrottleBlocking()) {
         requestInfo.pinRefusal = 'throttled';
         return false;
       }
@@ -3554,7 +3801,7 @@ export class AccountManager {
       // by the selection loop's _isAvailable, so the refusal reads 'unavailable' and the
       // edge moves at once instead of waiting out its budget on it.
       if ((account.inFlight || 0) >= this._pinBusyLimit(account)
-        && this._isAvailable(account, { allowWeeklyReserve: true, allowWeeklyCritical: true, model: requestInfo.model })) {
+        && this._isAvailable(account, { allowWeeklyReserve: true, allowWeeklyCritical: true, model: this._availabilityModel(account, requestInfo) })) {
         requestInfo.pinRefusedBusy = true;
         requestInfo.pinRefusal = 'busy';
         return false;
@@ -3567,7 +3814,7 @@ export class AccountManager {
     if (!this._isRequestCompatible(account, profile, requestInfo)) return false;
     // Cloud mirrors egress from the cloud's own IP — this machine's upstream throttle
     // and local queue fairness don't describe them.
-    const providerLike = account.type === 'provider' || Boolean(account.remote);
+    const providerLike = !isClaudeAccount(account) || Boolean(account.remote);
     // A request parked by the repeat cold-hop hold (red-team 2026-11-17 f1) still
     // registers a queue ticket like any queued request, but its ticket must not count
     // as a WAITER for anyone else: a queued waiter makes local Claude rows refuse every
@@ -3700,7 +3947,7 @@ export class AccountManager {
     // the others only when every preferred account is unavailable (the score loop's
     // pass-1 admits reserve accounts, so a loaded preferred account DOES give way).
     if (mode === 'prefer-claude') {
-      return account.type === 'provider' ? base : 0;
+      return isClaudeAccount(account) ? 0 : base;
     }
     if (mode === 'prefer-zai') {
       return account.provider === 'zai' ? 0 : base;
@@ -3905,7 +4152,21 @@ export class AccountManager {
   }
 
   _isRequestCompatible(account, profile, requestInfo = {}) {
-    if (!this._matchesProfile(account, profile)) return false;
+    const family = accountFamily(account);
+    const pinnedFamily = this.pinnedSessionProvider(requestInfo);
+    const only = pinnedFamily === 'codex' ? pinnedFamily : requestInfo.onlyProvider || (requestInfo.pinAccount ? null : pinnedFamily);
+    if (only && family !== only) return false;
+    if (family === 'codex') {
+      if (requestInfo.nativeCodexClient) {
+        if (account.codexAuth !== 'native' || account.remote || account.poolBenchedBy
+          || !account.accountUuid || !account.codexAccountId) return false;
+        if (requestInfo.nativeCodexOwner && nativeCodexOwnerIdentity(account) !== requestInfo.nativeCodexOwner) return false;
+      }
+      if ((!['all', 'codex'].includes(profile) && only !== 'codex') || requestInfo.codexCompatible !== true) return false;
+      if (!codexModelFor(requestInfo, account)) return false;
+      return !account.remote || String(requestInfo.path || '').startsWith('/v1/');
+    }
+    if (profile === 'codex' || !this._matchesProfile(account, profile)) return false;
     // A cloud mirror carries Anthropic-API traffic only (/v1/…). Browser noise
     // (favicon, stray GETs) must never be forwarded — on the remote it finds no
     // route, queues up to the hold window, and pins a link lease the whole time
@@ -3970,6 +4231,12 @@ export class AccountManager {
       if (this._claudeFallbackFor(account.provider) === 'never') return false;
     }
     return true;
+  }
+
+  rememberMessageRoute(id, provider, model) {
+    if (!['codex', 'zai', 'kimi'].includes(provider) || typeof id !== 'string' || id.length > 300
+      || typeof model !== 'string' || !/^[a-z0-9][a-z0-9._-]{0,100}$/i.test(model)) return;
+    lruSet(this.recentMessageRoutes, id, { provider, model });
   }
 
   _noteRequestPolicy(requestInfo = {}) {
@@ -4165,13 +4432,22 @@ export class AccountManager {
     // of the same subscription (uuid:U vs uuid:U:org) groups with self and must
     // never count as a second roomy member of the pool.
     const selfGroup = new Set(this.capacityGroupOf(self));
+    const family = self?.provider === 'codex' ? 'codex' : 'claude';
     const selfProfiles = self?.profiles || ['claude', 'all'];
+    const ownModels = family === 'codex' ? self.quota?.codexModels ?? self.codexModels : null;
     const roomLeft = (util, ceiling, room) => Number.isFinite(util) && util <= ceiling - room;
     const roomy = [];
     for (const p of this.accounts) {
       const id = this.capacityIdentity(p);
       if (id == null || selfGroup.has(p)) continue;
-      if (p.type !== 'oauth' || p.enabled === false) continue;
+      if (p.type !== 'oauth' || p.enabled === false || accountFamily(p) !== family) continue;
+      if (family === 'codex') {
+        const peerModels = p.quota?.codexModels ?? p.codexModels;
+        // Codex threads stay on this provider, and accounts can have different
+        // entitlements. An unknown or incomplete model set cannot cover a hold.
+        if (!ownModels?.length || !peerModels?.length
+          || ownModels.some(model => !peerModels.some(peer => peer.slug === model.slug))) continue;
+      }
       // A benched local copy is skipped; its identity is counted through the cloud
       // MIRROR of the same account (one peer per capacity group, below).
       if (p.poolBenchedBy) continue;
@@ -4185,11 +4461,14 @@ export class AccountManager {
       const q = p.quota || {};
       // Probe-fresh only: a peer whose reading predates this sweep's decision is
       // unknown capacity, and unknown capacity must not hold a claim.
-      const fresh = q.lastProbeOkAt != null && now - q.lastProbeOkAt <= CLAIM_FRESH_MS;
+      const readingAt = family === 'codex' ? q.codexWeeklyReadingAt : q.lastProbeOkAt;
+      const fresh = readingAt != null && now - readingAt <= CLAIM_FRESH_MS;
       if (!fresh) continue;
       const wkCeiling = this._effectiveCap(p, 'wk', now) ?? 1;
       if (!roomLeft(q.unified7d, wkCeiling, POLICY.holdPeerWeeklyRoom)) continue;
-      if (!roomLeft(q.unified5h, this._sessionBenchThreshold(p, now), POLICY.holdPeerSessionRoom)) continue;
+      if (!(family === 'codex' && q.codexFiveHourAbsent === true)
+        && !roomLeft(q.unified5h, this._sessionBenchThreshold(p, now), POLICY.holdPeerSessionRoom)) continue;
+      if (family === 'codex' && Object.values(q.codexScopedFiveHour || {}).some(e => e && !roomLeft(e.utilization, 1, POLICY.holdPeerSessionRoom))) continue;
       const buckets = Object.values(q.scopedWeekly || {}).filter(e => e && e.isActive !== false);
       if (buckets.some(e => !roomLeft(e.utilization, 1, POLICY.holdPeerWeeklyRoom))) continue;
       // One peer per capacity GROUP (lowest member index as its key): an org-less twin
@@ -4198,7 +4477,7 @@ export class AccountManager {
     }
     if (!selfProfiles.length) return 0;
     return Math.min(...selfProfiles.map(pr =>
-      new Set(roomy.filter(({ p }) => this._matchesProfile(p, pr)).map(({ key }) => key)).size));
+      new Set(roomy.filter(({ p }) => family === 'codex' || this._matchesProfile(p, pr)).map(({ key }) => key)).size));
   }
 
   // ── R7 hold register (red-team r2 #1/#2) ──────────────────────────────────
@@ -4240,9 +4519,10 @@ export class AccountManager {
     // capacity group is self, never a second holder. An older cloud exports no
     // wallHolding, so it adds none (the previous behaviour).
     const selfGroup = new Set(this.capacityGroupOf(self).map(x => x.index));
-    const remoteHolders = this.accounts.filter(a => a !== self && a.remote && a.enabled !== false
+    const family = accountFamily(self);
+    const remoteHolders = this.accounts.filter(a => a !== self && accountFamily(a) === family && a.remote && a.enabled !== false
       && a._remoteWallHolding === true && !selfGroup.has(a.index)).length;
-    return 1 + this.accounts.filter(a => a !== self && this.isHoldingWall(a, now)).length + remoteHolders;
+    return 1 + this.accounts.filter(a => a !== self && accountFamily(a) === family && this.isHoldingWall(a, now)).length + remoteHolders;
   }
 
   /**
@@ -4374,8 +4654,9 @@ export class AccountManager {
     // at weeklyExhaustedThreshold, so it's chosen only as overflow (rarely
     // re-429ing). Scoped weekly is otherwise absent from scoring. Soft, never a
     // bench; 0 below reserve and for models with no scoped cap.
-    const scopedPace = requestInfo.model
-      ? this._scopedScarcity(account, requestInfo.model, now) * this.scheduler.paceCostWeight
+    const scopedModel = this._availabilityModel(account, requestInfo);
+    const scopedPace = scopedModel
+      ? this._scopedScarcity(account, scopedModel, now) * this.scheduler.paceCostWeight
       : 0;
 
     const fleetRecentWeight = ctx?.fleetRecentWeight ?? 0;
@@ -4475,6 +4756,11 @@ export class AccountManager {
     if (requestInfo.isCountTokens) return;
     requestInfo._notedServed = account.name;
     requestInfo._servedAt = Date.now();
+    const providerKey = accountFamily(account);
+    const providerKeyForConversation = this._providerConversationKey(requestInfo);
+    if (providerKeyForConversation && !this.conversationProvider.has(providerKeyForConversation)) {
+      lruSet(this.conversationProvider, providerKeyForConversation, providerKey);
+    }
     const key = this._affinityKey(requestInfo);
     const prev = key ? this.conversationLastAccount.get(key) : undefined;
     this._noteHomeServed(requestInfo, account, prev);
@@ -4526,6 +4812,99 @@ export class AccountManager {
    *  terminal key when a conversation id exists. When identity is genuinely broken
    *  (a fresh hash every request) the home is simply never found, so the normal pick
    *  stands — never a forced or wrong return. */
+  _sessionRoutingFor(providerKey) {
+    const mode = this.scheduler.providers?.[providerKey]?.sessionRouting ?? this.scheduler.sessionRouting;
+    if (mode === 'same-provider' || mode === 'cross-provider') return mode;
+    return 'cross-provider';
+  }
+
+  _providerConversationKey(requestInfo) {
+    const caller = requestInfo.caller;
+    const key = requestInfo.clientThreadId ? 'cc:' + requestInfo.clientThreadId : this._homeKey(requestInfo);
+    return key && caller && caller !== 'legacy-key' ? caller + ':' + key : key;
+  }
+
+  pinnedSessionProvider(requestInfo) {
+    const provider = this.conversationProvider.get(this._providerConversationKey(requestInfo));
+    return provider && this._sessionRoutingFor(provider) === 'same-provider' ? provider : null;
+  }
+
+  nativeCodexOwner(key) {
+    return this.nativeCodexConversationOwners.get(key) || null;
+  }
+
+  rememberNativeCodexOwner(key, identity) {
+    if (/^codex-wire:[a-f0-9]{64}$/.test(key) && /^[a-f0-9]{64}$/.test(identity)) {
+      lruSet(this.nativeCodexConversationOwners, key, identity);
+    }
+  }
+
+  forgetNativeCodexOwner(key, identity) {
+    if (this.nativeCodexConversationOwners.get(key) === identity) this.nativeCodexConversationOwners.delete(key);
+  }
+
+  exportNativeCodexConversationOwners() {
+    return [...this.nativeCodexConversationOwners];
+  }
+
+  restoreNativeCodexConversationOwners(entries) {
+    if (!Array.isArray(entries)) return;
+    this.nativeCodexConversationOwners.clear();
+    for (const entry of entries) {
+      if (Array.isArray(entry)) this.rememberNativeCodexOwner(entry[0], entry[1]);
+    }
+  }
+
+  beginSessionProviderAttempt(lease) {
+    const { account, requestInfo } = lease;
+    if (!requestInfo || requestInfo.isCountTokens || requestInfo.nativeCodexClient) return true;
+    const key = this._providerConversationKey(requestInfo);
+    if (!key) return true;
+    const family = accountFamily(account);
+    const origin = this.conversationProvider.get(key);
+    if (origin) return !this.sessionProviderDrain || origin === family || this._sessionRoutingFor(origin) === 'cross-provider';
+    const sticky = this._sessionRoutingFor(family) === 'same-provider';
+    if (this.sessionProviderDrain) {
+      // A new sticky send belongs to the next worker. Unrelated cross-provider
+      // retries on this draining worker can still proceed.
+      if (sticky) return false;
+      for (const [pendingKey] of this.pendingSessionProviders.values()) {
+        if (pendingKey === key) return false;
+      }
+    } else if (sticky) {
+      this.pendingSessionProviders.set(lease, [key, family]);
+    }
+    return true;
+  }
+
+  settleSessionProviderAttempt(lease) {
+    this.pendingSessionProviders.delete(lease);
+  }
+
+  sealSessionProviderHandoff() {
+    // An outstanding first turn may finish successfully after this final flush.
+    // A confirmed origin wins. Conservatively retain the family of an unresolved
+    // send; a definitive failure before this point already released its lease.
+    for (const [key, family] of this.pendingSessionProviders.values()) {
+      if (!this.conversationProvider.has(key)) lruSet(this.conversationProvider, key, family);
+    }
+  }
+
+  exportSessionProviders() {
+    return [...this.conversationProvider];
+  }
+
+  restoreSessionProviders(entries) {
+    if (!Array.isArray(entries)) return; // legacy or unreadable snapshot
+    this.conversationProvider.clear();
+    for (const entry of entries) {
+      if (Array.isArray(entry) && typeof entry[0] === 'string' && entry[0]
+        && typeof entry[1] === 'string' && entry[1] && !this.conversationProvider.has(entry[0])) {
+        lruSet(this.conversationProvider, entry[0], entry[1]);
+      }
+    }
+  }
+
   _homeKey(requestInfo = {}) {
     return requestInfo.affinityKey || requestInfo.sessionKey || null;
   }
@@ -4706,7 +5085,7 @@ export class AccountManager {
     if (excludedIndexes.has(last.index)) return 'released:excluded';
     if (!this._matchesRequest(last, requestInfo.profile || 'claude', requestInfo)) return 'released:not-eligible';
     const unlock = weeklyOptions.allowWeeklyCritical ? null : this._criticalUnlock(last, requestInfo, excludedIndexes, null, now);
-    const avail = { ...weeklyOptions, allowWeeklyCritical: weeklyOptions.allowWeeklyCritical || !!unlock, model: requestInfo.model, now };
+    const avail = { ...weeklyOptions, allowWeeklyCritical: weeklyOptions.allowWeeklyCritical || !!unlock, model: this._availabilityModel(last, requestInfo), now };
     if (!this._isAvailable(last, avail)) return `released:unavailable(${this._unavailableCause(last, now)})`;
     const gate = this._affinityRelease(last, unlock);
     if (gate) return `released:${gate}`;
@@ -4739,6 +5118,97 @@ export class AccountManager {
     return account.status || 'other';
   }
 
+  _notePlacementFault() {
+    if (this.placementFaultLogged) return;
+    this.placementFaultLogged = true;
+    console.log('[MaxPool] A placement comparison could not be recorded. Further comparison errors are suppressed for this worker.');
+  }
+
+  placementComparison() {
+    return { ...this.placementCounts };
+  }
+
+  // A quota percentage is not a quantity of work. Use recent, completed, measured
+  // cycles on the common token axis. Cache only the tank size; all quota and
+  // eligibility checks still use current readings at the time of placement.
+  _placementTank(account, window, now) {
+    let cache = this.placementTanks.get(account);
+    if (!cache) this.placementTanks.set(account, cache = {});
+    if (!cache[window] || now >= cache[window].until || now < cache[window].at) {
+      const t = this.capacityTank(account.index, window);
+      const size = t?.source === 'cycles' && t.exact >= 2 && !t.bounded && t.recent > 0 ? t.recent : null;
+      cache[window] = { at: now, until: now + 60_000, size };
+    }
+    return cache[window].size;
+  }
+
+  _placementOpportunity(account, model, now) {
+    const q = account.quota;
+    const window = capacityKpiWindow(account);
+    if (account.provider === 'codex' && q.unified5h != null && !q.codexSharedFiveHourVerified) return null;
+    const readAt = account.provider === 'codex' ? q.codexWeeklyReadingAt : q.lastProbeOkAt;
+    if (!(readAt > 0 && readAt <= now && now - readAt <= CLAIM_FRESH_MS)) return null;
+    const resetAt = this._capWindowFields(account, window).resetAt;
+    if (!(resetAt > now)) return null;
+    const scope = this._quotaScope(account, model);
+    // No token-denominated tank is measured for a named sublimit. Decline the
+    // comparison if it is near the wall rather than counting it as usable work.
+    if ([q.scopedWeekly?.[scope], q.codexScopedFiveHour?.[scope]]
+      .some(e => e?.isActive !== false && e?.utilization >= this.scheduler.weeklyReserveThreshold)) return null;
+    const remaining = kind => {
+      const used = this._windowUtilization(account, kind);
+      const size = this._placementTank(account, kind, now);
+      if (!size || !Number.isFinite(used)) return null;
+      const ceiling = this._effectiveCap(account, kind, now) ?? 1;
+      return Math.max(0, ceiling - used) * size;
+    };
+    let spare = remaining(window);
+    if (!(spare > 0)) return null;
+    if (window === 'wk' && this._windowUtilization(account, 'ses') != null) {
+      const sessionSpare = remaining('ses');
+      if (!(sessionSpare > 0)) return null;
+      spare = Math.min(spare, sessionSpare);
+    }
+    const reset = account.autoRedeemReset === true && (account.remote
+      ? account.remoteCodexResetOpportunity : this.codexResetOpportunity?.(account, now));
+    return { window, resetAt, rate: spare / (resetAt - now),
+      credit: reset?.validUntil > now && reset.expiresAt > now ? reset.expiresAt : Infinity };
+  }
+
+  _comparePlacement(actual, candidates, request, now) {
+    this.placementCounts.observed++;
+    const chosen = candidates.find(c => c.account === actual);
+    if (!chosen || candidates.length < 2) return null;
+    const model = this._availabilityModel(actual, request);
+    if (!model) return null;
+    // Evaluate only near ties within the winning eligible tier. A different
+    // provider/model, an override, or materially higher load is not a substitute.
+    const others = candidates.filter(c => c !== chosen && c.priority === chosen.priority
+      && c.score <= chosen.score + 0.5 && cacheProvider(actual) === cacheProvider(c.account)
+      && this._availabilityModel(c.account, request) === model && c.account.model === actual.model
+      && JSON.stringify(c.account.modelMap || {}) === JSON.stringify(actual.modelMap || {}));
+    if (!others.length) return null;
+    let best = this._placementOpportunity(actual, model, now);
+    if (!best) return null;
+    let alternate = null;
+    let comparable = false;
+    for (const { account } of others) {
+      const opportunity = this._placementOpportunity(account, model, now);
+      if (!opportunity || opportunity.window !== best.window) continue;
+      comparable = true;
+      if (opportunity.credit < best.credit || (opportunity.credit === best.credit && opportunity.rate > best.rate)) {
+        best = opportunity;
+        alternate = account;
+      }
+    }
+    if (!comparable) return null;
+    this.placementCounts.comparable++;
+    if (alternate) this.placementCounts.disagreed++;
+    const alternative = alternate && !alternate.remote && !alternate.poolBenchedBy
+      ? { owner: this._localCacheKeys(alternate)[0], window: best.window, resetAt: best.resetAt, at: now } : null;
+    return { alternative };
+  }
+
   /**
    * Per-model weekly pace-overage for `model`'s family, or 0 when the account has
    * no scoped cap for it, the cap is inactive, or it's below the reserve tier
@@ -4746,12 +5216,12 @@ export class AccountManager {
    * a scoped window about to reset is cheap to spend.
    */
   _scopedScarcity(account, model, now = Date.now()) {
-    const fam = modelFamily(model);
-    if (!fam) return 0;
-    const e = account.quota?.scopedWeekly?.[fam];
-    if (!e || e.isActive === false || e.utilization == null) return 0;
-    if (e.utilization < this.scheduler.weeklyReserveThreshold) return 0;
-    return this._windowScarcity(e.utilization, e.resetAt, WEEK_MS, now);
+    const family = this._quotaScope(account, model);
+    if (!family) return 0;
+    const scarcity = (reading, duration) => reading?.isActive !== false && reading?.utilization >= this.scheduler.weeklyReserveThreshold
+      ? this._windowScarcity(reading.utilization, reading.resetAt, duration, now) : 0;
+    return Math.max(scarcity(account.quota.scopedWeekly?.[family], WEEK_MS),
+      scarcity(account.quota.codexScopedFiveHour?.[family], FIVE_HOUR_MS));
   }
 
   /**
@@ -4919,7 +5389,7 @@ export class AccountManager {
     for (const a of this.accounts) {
       if (excludedIndexes.has(a.index)) continue;
       if (!this._matchesRequest(a, profile, requestInfo)) continue;
-      if (!this._isAvailable(a, { allowWeeklyReserve: true, allowWeeklyCritical: false, model: requestInfo.model, now })) continue;
+      if (!this._isAvailable(a, { allowWeeklyReserve: true, allowWeeklyCritical: false, model: this._availabilityModel(a, requestInfo), now })) continue;
       const target = this._weeklyRawState(a) === 'reserve'
         ? this.scheduler.reserveConcurrencyTarget
         : this.scheduler.perAccountConcurrencyTarget;
@@ -5205,6 +5675,7 @@ export class AccountManager {
     }
     this.noteCapacityWindowAdvance(account.name, 'ses', prevSesReset, usage.fiveHour?.resetAt, prevSesUtil);
     this.noteCapacityWindowAdvance(account.name, 'wk', prevWkReset, usage.sevenDay?.resetAt, prevWkUtil);
+    if (!usage.error) this.observeRoutingQuota(account, 'wk', usage.sevenDay, sentAt);
     // Utilization readings feed the capacity ESTIMATE. The probe path passes per-window
     // marks so the DELTA method can difference consecutive readings.
     this.capacity.noteUtilizationObserved(Date.now(), [
@@ -5224,31 +5695,8 @@ export class AccountManager {
     // omits the family, or reports the pre-429 level, would otherwise un-bench it
     // and trigger an immediate re-429 flap). _clearExpiredQuotas self-clears it at
     // resetAt even if probes die.
-    if (usage.scopedWeekly && typeof usage.scopedWeekly === 'object') {
-      const now = Date.now();
-      const prev = (q.scopedWeekly && typeof q.scopedWeekly === 'object') ? q.scopedWeekly : {};
-      const fresh = {};
-      for (const [fam, e] of Object.entries(usage.scopedWeekly)) {
-        if (!e) continue;
-        fresh[fam] = {
-          utilization: e.utilization != null ? clamp01(e.utilization) : null,
-          resetAt: e.resetAt != null ? e.resetAt : null,
-          severity: e.severity || null,
-          isActive: e.isActive !== false,
-        };
-      }
-      for (const [fam, pe] of Object.entries(prev)) {
-        if (!pe || !pe.reactive || pe.resetAt == null || pe.resetAt <= now) continue;
-        const f = fresh[fam];
-        // Probe absent, null, or LOWER than the reactive bench → keep the bench.
-        // Probe CONFIRMS >= the reactive level → take the fresh reading (still >=
-        // threshold, so still exhausted; no stickiness needed).
-        if (!f || f.utilization == null || f.utilization < (pe.utilization ?? 0)) {
-          fresh[fam] = { ...pe };
-        }
-      }
-      q.scopedWeekly = fresh;
-    }
+    if (usage.scopedWeekly) q.scopedWeekly = mergeScopedReadings(q.scopedWeekly, usage.scopedWeekly);
+    if (usage.codexScopedFiveHour) q.codexScopedFiveHour = mergeScopedReadings(q.codexScopedFiveHour, usage.codexScopedFiveHour);
 
     q.lastProbeOkAt = Date.now();
     // C1 (finding 1): the SEND time orders this reading against a claim — a probe
@@ -5280,6 +5728,87 @@ export class AccountManager {
       account.probing = false;
       account.requalify = true;
     }
+  }
+
+  applyCodexUsageData(accountIndex, usage, { sentAt = Date.now(), partial = false } = {}) {
+    const account = this.accounts[accountIndex];
+    if (!account || !usage || usage.error || sentAt < (account.codexQuotaSentAt || 0)) return;
+    // A positive reset must be followed by a full, newer quota read showing
+    // the weekly wall cleared before dropping its last observed 429 bench.
+    const wall = this.scheduler.weeklyExhaustedThreshold;
+    if (!partial && account.lastClaimAt && sentAt >= account.lastClaimAt
+      && account.status === 'throttled' && account.lastError === 'rate_limited'
+      && account.lastErrorAt <= account.lastClaimAt && account.quota.unified7d >= wall
+      && usage.sevenDay?.utilization < wall && usage.sevenDay.resetAt > sentAt) {
+      account.status = 'active';
+      account.rateLimitedUntil = null;
+      account.lastError = null;
+      account.lastErrorAt = null;
+    }
+    account.codexQuotaSentAt = sentAt;
+    const q = account.quota;
+    const emptyInventory = !partial && usage.quotaInventoryPresent !== false && Array.isArray(usage.modelBuckets)
+      && !usage.fiveHour && !usage.sevenDay && !usage.modelBuckets.length && !usage.modelFiveHourBuckets?.length;
+    const confirmsNoWeekly = emptyInventory && !q.unified5hReset && !q.unified7dReset;
+    if (usage.fiveHour) {
+      q.codexSharedFiveHourVerified = true;
+      q.codexFiveHourAbsent = false;
+    } else if (emptyInventory || (!partial && (usage.sevenDay || usage.modelFiveHourBuckets?.length || usage.modelBuckets?.length))) {
+      // A full provider snapshot supersedes the old parser's ambiguous shared value.
+      q.unified5h = q.unified5hReset = null;
+      q.codexSharedFiveHourVerified = true;
+      q.codexFiveHourAbsent = true;
+    }
+    if (Number.isFinite(usage.sevenDay?.utilization) && Number.isFinite(usage.sevenDay?.resetAt)) {
+      account.quota.codexWeeklyReadingAt = sentAt;
+    }
+    const named = (buckets, previous) => {
+      const entries = partial ? { ...previous } : {};
+      for (const bucket of buckets || []) {
+        const key = bucket.normalModelSlug || bucket.slug;
+        if (!key) continue;
+        entries[key] = { utilization: bucket.utilization, resetAt: bucket.resetAt, isActive: true };
+        // Some probes label a meter with an exact catalog model (e.g. Spark).
+        // Observed active-limit headers are authoritative when both are present.
+        if (/^(gpt-|o[1-9])/i.test(bucket.name || '') && !Object.hasOwn(q.codexLimitByModel || {}, bucket.name)) {
+          q.codexLimitByModel = { ...q.codexLimitByModel, [bucket.name]: key };
+        }
+      }
+      return entries;
+    };
+    this.applyUsageData(accountIndex, {
+      fiveHour: usage.fiveHour,
+      sevenDay: usage.sevenDay,
+      scopedWeekly: named(usage.modelBuckets, q.scopedWeekly),
+      codexScopedFiveHour: named(usage.modelFiveHourBuckets, q.codexScopedFiveHour),
+      ...(usage.sevenDay ? { weeklyAbsent: false } : confirmsNoWeekly ? { weeklyAbsent: true } : {}),
+    }, { sentAt });
+    if (usage.resetCredits) {
+      const summary = { ...usage.resetCredits, checkedAt: Date.now() };
+      account.codexResetCredits = summary;
+      account.quota.codexResetCredits = summary;
+    }
+  }
+
+  applyCodexQuotaHeaders(accountIndex, headers, sentAt, model) {
+    const account = this.accounts[accountIndex];
+    if (!account) return;
+    this._noteAccountResponse(account);
+    if (sentAt < (account.codexQuotaSentAt || 0)) return;
+    const parsed = parseCodexQuota(headers);
+    const activeLimit = parseCodexActiveLimit(headers);
+    if (model && activeLimit) {
+      account.quota.codexLimitByModel = { ...account.quota.codexLimitByModel, [model]: activeLimit };
+    }
+    if (!Object.keys(parsed).length) return;
+    account.quota.lastHeaderQuotaAt = Date.now();
+    const window = (utilization, resetAt) => utilization == null ? null : { utilization, resetAt };
+    this.applyCodexUsageData(accountIndex, {
+      fiveHour: window(parsed.unified5h, parsed.unified5hReset),
+      sevenDay: window(parsed.unified7d, parsed.unified7dReset),
+      modelBuckets: parsed.modelBuckets,
+      modelFiveHourBuckets: parsed.modelFiveHourBuckets,
+    }, { sentAt, partial: true });
   }
 
   /**
@@ -5400,13 +5929,8 @@ export class AccountManager {
   }
 
   monthlyPriceFor(account) {
-    // A cloud mirror carries no credential, so this pool cannot read its subscription;
-    // the cloud pool reads it and exports it per row (remotePlan / remoteMonthlyPriceUSD).
-    if (account?.remote) {
-      const rp = planMonthlyUSD(account.remotePlan);
-      if (rp != null) return rp;
-      if (account.remoteMonthlyPriceUSD != null) return account.remoteMonthlyPriceUSD;
-    }
+    // Billing belongs to the operator. Never use a linked worker's prices.
+    if (account?.remote) return null;
     // GLM: the live z.ai subscription value (renewPrice ÷ cycle months, from the prober)
     // is authoritative; a configured `plan` (receipts) is only the fallback.
     if (account?.type === 'provider') return account.monthlyPriceUSD ?? planMonthlyUSD(account?.plan);
@@ -5418,7 +5942,7 @@ export class AccountManager {
       if (Number.isFinite(hit)) return hit;
     }
     // Owner 2026-11-06: every Anthropic account is monthly $200 — the default plan below.
-    return account?.type === 'oauth' ? DEFAULT_CLAUDE_PLAN.priceUsd / DEFAULT_CLAUDE_PLAN.billingMonths : null;
+    return account && isClaudeOAuthAccount(account) ? DEFAULT_CLAUDE_PLAN.priceUsd / DEFAULT_CLAUDE_PLAN.billingMonths : null;
   }
 
   applyResetCards(accountIndex, cards) {
@@ -5531,6 +6055,8 @@ export class AccountManager {
       q.weeklyAbsent = true;
     }
     q.lastProbeOkAt = Date.now();
+    const window = capacityKpiWindow(account);
+    this.observeRoutingQuota(account, window, window === 'ses' ? usage.ses : usage.wk);
     this.noteCapacityWindowAdvance(account.name, 'ses', prevSesReset, usage.ses?.resetAt, prevSesUtil);
     this.noteCapacityWindowAdvance(account.name, 'wk', prevWkReset, usage.wk?.resetAt, prevWkUtil);
     this.capacity.noteUtilizationObserved(Date.now(), [
@@ -5554,6 +6080,11 @@ export class AccountManager {
     // (a full sweep ~ N × interval/6), so a healthy account refreshes well inside
     // this window — the marker only fires on a genuine multi-sweep probe failure.
     return (now - last) > Math.max(3 * interval, 180_000);
+  }
+
+  _noteAccountResponse(account) {
+    account.usage.totalRequests++;
+    account.usage.lastUsed = new Date().toISOString();
   }
 
   /**
@@ -5589,7 +6120,10 @@ export class AccountManager {
     const r5h = headers['anthropic-ratelimit-unified-5h-reset'];
     const r7d = headers['anthropic-ratelimit-unified-7d-reset'];
     if (r5h) account.quota.unified5hReset = parseResetHeader(r5h);
-    if (r7d) account.quota.unified7dReset = parseResetHeader(r7d);
+    if (r7d) {
+      account.quota.unified7dReset = parseResetHeader(r7d);
+      this.observeRoutingQuota(account, 'wk', { utilization: u7d, resetAt: account.quota.unified7dReset });
+    }
 
     // We switched to this account to discover its weekly quota; now that we
     // know it, flag for re-evaluation so selection can pick the best account.
@@ -5664,8 +6198,7 @@ export class AccountManager {
       || genericLimit != null || genericRemaining != null;
     if (gotQuotaHeader) account.quota.lastHeaderQuotaAt = Date.now();
 
-    account.usage.totalRequests++;
-    account.usage.lastUsed = new Date().toISOString();
+    this._noteAccountResponse(account);
 
     // Log when approaching quota
     if (this._isNearQuota(account)) {
@@ -5784,14 +6317,15 @@ export class AccountManager {
   capacityGroupOf(a) {
     const id = this.capacityIdentity(a);
     if (!id) return [a];
-    const same = this.accounts.filter(x => this.capacityIdentity(x) === id);
+    const familyRows = this.accounts.filter(x => cacheProvider(x) === cacheProvider(a));
+    const same = familyRows.filter(x => this.capacityIdentity(x) === id);
     // `uuid:<user>[:<org>]`: a row whose organization is unknown (saved before orgs
     // were recorded, or mirrored from an older pool) is still the same login as the
     // user's org-bearing row while that user has ONE known organization here. Two
     // known organizations are two subscriptions: then only exact ids group.
     if (!id.startsWith('uuid:')) return same;
     const user = id.split(':')[1];
-    const rows = this.accounts.filter(x => {
+    const rows = familyRows.filter(x => {
       const xid = this.capacityIdentity(x);
       return xid && xid.startsWith('uuid:') && xid.split(':')[1] === user;
     });
@@ -5871,13 +6405,13 @@ export class AccountManager {
       const { primary, group, id } = g;
       const localRow = group.find(x => !x.remote);
       const withPrice = [primary, ...group].find(x => x && this.monthlyPriceFor(x) != null) || primary;
-      const withPlan = [primary, ...group].find(x => x && (x.plan || x.remotePlan)) || null;
+      const withPlan = [primary, ...group].find(x => x && !x.remote && x.plan) || null;
       rows.push({
         index: primary.index, group: group.map(x => x.index), unresolved: !id,
         displayName: (localRow || primary).name.replace(/ ☁$/, ''),
         where: this.capacityWhere(primary),
         priceAccount: withPrice,
-        plan: withPlan ? sanitizePlan(withPlan.plan || withPlan.remotePlan) : (primary.type === 'oauth' ? DEFAULT_CLAUDE_PLAN : null),
+        plan: withPlan ? sanitizePlan(withPlan.plan) : (localRow && isClaudeOAuthAccount(localRow) ? DEFAULT_CLAUDE_PLAN : null),
       });
     }
     return rows;
@@ -5927,7 +6461,7 @@ export class AccountManager {
     return Boolean(hideDisabled && a && (a.enabled === false || a.poolBenchedBy));
   }
 
-  accrueCapacity(accountIndex, { input = 0, output = 0, cacheRead = 0, cacheCreation = 0, model = null } = {}) {
+  accrueCapacity(accountIndex, { input = 0, output = 0, cacheRead = 0, cacheCreation = 0, model = null } = {}, at) {
     const account = this.accounts[accountIndex];
     if (!account) return;
     // A no-weekly plan (z.ai legacy TOKENS_LIMIT, weeklyAbsent) has no weekly window to
@@ -5936,7 +6470,116 @@ export class AccountManager {
     // window + day buckets (the 7d volume) are the real signals for such accounts.
     const windows = account.type === 'provider' && account.quota?.weeklyAbsent
       ? ['ses'] : ['ses', 'wk'];
-    this.capacity.accrue(account.name, { input, output, cacheRead, cacheCreation, model }, undefined, windows);
+    this.capacity.accrue(account.name, { input, output, cacheRead, cacheCreation, model }, at, windows, account.remote ? false : this._localCacheKeys(account)[0]);
+  }
+
+  _localCacheKeys(account) {
+    const key = cacheOwnerKey(account);
+    if (account.type !== 'oauth' || !account.accountUuid || nativeCodexOwnerIdentity(account)) return [key];
+    // The account/organization pair is often learned after the first request.
+    // Scope the original observations once, only when one organization qualifies.
+    const orgs = new Set();
+    for (const a of this.accounts) {
+      if (cacheProvider(a) !== cacheProvider(account) || (a.remoteUuid || a.accountUuid) !== account.accountUuid) continue;
+      const org = a.remoteOrganizationUuid || a.organizationUuid;
+      if (org) orgs.add(org);
+    }
+    const bare = cacheOwnerKey({ ...account, organizationUuid: null });
+    const single = orgs.size === 1 ? cacheOwnerKey({ ...account, organizationUuid: [...orgs][0] }) : null;
+    const assigned = this.capacity.assignCacheOwner(bare, single);
+    const primary = account.organizationUuid ? key : single || (assigned
+      ? JSON.stringify([cacheProvider(account), 'unknown-organization:' + account.accountUuid]) : bare);
+    return assigned === primary ? [primary, bare] : [primary];
+  }
+
+  _ownerCacheWindows(account, now) {
+    if (account.remote) {
+      const snapshot = account._remoteCacheWindows;
+      if (!snapshot) return null;
+      // On link loss, retain the observed lifetime total. The remote's old
+      // rolling windows can no longer be evaluated at the current time.
+      const stale = now - snapshot.asOf > STATUS_STALE_DOWN_MS;
+      return account._remoteCacheOffline || stale ? { ...snapshot, offline: true } : snapshot;
+    }
+    const observations = this._localCacheKeys(account).map(key => this.capacity.ownerCacheWindows(key, now)).filter(Boolean);
+    if (observations.length <= 1) return observations[0] || null;
+    return { ...combineCacheWindows(observations), source: observations.at(-1).source };
+  }
+
+  accountCacheWindows(account, now = Date.now()) {
+    if (!account) return null;
+    return combineCacheWindows(this.capacityGroupOf(account).map(a => this._ownerCacheWindows(a, now)));
+  }
+
+  _ownedProviderCache(now) {
+    const by = new Map(), represented = new Set();
+    const add = (provider, snapshot) => {
+      if (!by.has(provider)) by.set(provider, []);
+      by.get(provider).push(snapshot);
+    };
+    for (const account of this.accounts) {
+      if (account.remote) continue;
+      for (const key of this._localCacheKeys(account)) represented.add(key);
+      add(cacheProvider(account), this._ownerCacheWindows(account, now));
+    }
+    // Keep unassigned organizations and removed accounts in the holder's total.
+    for (const key of this.capacity.ownerCacheKeys()) {
+      if (!represented.has(key)) add(JSON.parse(key)[0], this.capacity.ownerCacheWindows(key, now));
+    }
+    return Object.fromEntries([...by].map(([provider, rows]) => {
+      const summary = combineCacheWindows(rows);
+      return [provider, summary && { ...summary, source: this.capacity.poolCacheSource }];
+    }));
+  }
+
+  providerCacheWindows(now = Date.now()) {
+    const by = new Map(Object.entries(this._ownedProviderCache(now)).map(([provider, snapshot]) => [provider, [snapshot]]));
+    const add = (provider, snapshot) => {
+      if (!by.has(provider)) by.set(provider, []);
+      by.get(provider).push(snapshot);
+    };
+    const coveredAccounts = new Set();
+    for (const [name, peer] of this._remoteProviderCache) {
+      for (const [provider, snap] of peer.providers) {
+        const stale = now - snap.asOf > STATUS_STALE_DOWN_MS;
+        add(provider, peer.offline || stale ? { ...snap, offline: true } : snap);
+      }
+      for (const a of this.accounts) {
+        if (a.remote?.linkName === name && peer.providers.has(cacheProvider(a)) && a._remoteCacheWindows?.source) {
+          coveredAccounts.add(a._remoteCacheWindows.source);
+        }
+      }
+    }
+    // Older peers have account snapshots only. Those cannot establish whether
+    // historical provider traffic remains unattributed. Show the observed part.
+    for (const account of this.accounts) {
+      if (!account.remote) continue;
+      const provider = cacheProvider(account);
+      if (this._remoteProviderCache.get(account.remote.linkName)?.providers.has(provider)) continue;
+      const snap = this._ownerCacheWindows(account, now);
+      if (snap?.source && coveredAccounts.has(snap.source)) continue;
+      add(provider, snap);
+      add(provider, null);
+    }
+    return Object.fromEntries([...by].map(([provider, rows]) => [provider, combineCacheWindows(rows)]));
+  }
+
+  restoreAccountCacheHours(saved, now = Date.now()) {
+    const locals = this.accounts.filter(account => !account.remote);
+    const names = new Map(), owners = new Map();
+    for (const account of locals) {
+      names.set(account.name, (names.get(account.name) || 0) + 1);
+      const key = this._localCacheKeys(account)[0];
+      if (!owners.has(key)) owners.set(key, []);
+      owners.get(key).push(account.name);
+    }
+    // Display names can be reassigned. Only the initial migration can use
+    // name-based legacy hours. New owner keys start with their own observations.
+    const legacy = this.capacity.legacyCacheImportComplete ? null : saved;
+    for (const [key, aliases] of owners) {
+      this.capacity.restoreOwnerCache(key, aliases.filter(name => names.get(name) === 1), legacy, now);
+    }
+    this.capacity.legacyCacheImportComplete = true;
   }
 
   /** The vendor's CURRENT fullness reading for a window — the tank numerator's
@@ -5956,6 +6599,7 @@ export class AccountManager {
    *  window's tokens to it (pre-mortem M5; worst case is the no-weekly account whose
    *  probe latches refreshDead). Safe to call on every render tick and prober tick. */
   closeExpiredCapacityCycles(now = Date.now()) {
+    this.routingCapacity.advance(now);
     for (const a of this.accounts) {
       const q = a.quota || {};
       const pairs = a.type === 'provider'
@@ -6063,9 +6707,28 @@ export class AccountManager {
     if (paidAdd) account.usage.totalPaidTokens = (account.usage.totalPaidTokens || 0) + paidAdd;
   }
 
-  /**
-   * Mark an account as rate-limited for a given duration.
-   */
+  /** Put an account back in service after its limit was RESET (a banked reset was
+   *  spent on it). The "rate limited" bench recorded the OLD window; the reset opened a
+   *  new one, so keeping the bench parks a freshly paid-for week (live 2026-11-27: a
+   *  weekly card was redeemed on three z.ai accounts that then sat idle up to 24h).
+   *  Only a rate-limit bench is lifted — an auth error, a cooldown or a provisional
+   *  upstream failure is not about quota and stays. */
+  clearRateLimited(accountIndex) {
+    const account = this.accounts[accountIndex];
+    // Status alone: a 429 burst benches with status 'throttled', and an in-flight request
+    // that then fails with a timeout or a 5xx rewrites lastError while the bench stays.
+    // Auth failures set status 'error', so they are not lifted.
+    if (!account || account.status !== 'throttled') return false;
+    account.status = 'active';
+    account.rateLimitedUntil = null;
+    account.lastError = null;
+    account.lastErrorAt = null;
+    account.provisionalRateLimitFingerprint = null;
+    account.recoveredAt = Date.now();
+    return true;
+  }
+
+  /** Mark an account as rate-limited for a given duration. */
   markRateLimited(accountIndex, retryAfterSeconds, options = {}) {
     const account = this.accounts[accountIndex];
     if (!account) return;
@@ -6078,8 +6741,9 @@ export class AccountManager {
     // per-request excludedIndexes; future same-model requests are steered by the
     // scoped gate; future other-model requests keep using this account.
     if (options.modelScope) {
-      account.quota.scopedWeekly = account.quota.scopedWeekly || {};
-      account.quota.scopedWeekly[options.modelScope] = {
+      const field = account.provider === 'codex' && options.modelWindow === '5h' ? 'codexScopedFiveHour' : 'scopedWeekly';
+      account.quota[field] ||= {};
+      account.quota[field][options.modelScope] = {
         utilization: 1,
         resetAt: Date.now() + (retryAfter * 1000),
         severity: 'critical',
@@ -6091,7 +6755,7 @@ export class AccountManager {
       };
       account.lastStatus = options.status || 429;
       account.lastErrorAt = Date.now();
-      console.log(`[alPool] Account "${account.name}" ${options.modelScope} weekly limit hit — scoped bench ${retryAfter}s (account stays active for other models)`);
+      console.log(`[alPool] Account "${account.name}" ${options.modelScope} ${options.modelWindow || 'weekly'} limit hit — scoped bench ${retryAfter}s (account stays active for other models)`);
       return;
     }
 
@@ -6271,6 +6935,9 @@ export class AccountManager {
   async ensureTokenFresh(accountIndex, force = false) {
     const account = this.accounts[accountIndex];
     if (!account || account.type !== 'oauth' || !account.refreshToken) return true;
+    // The in-memory token changes before the disk write finishes. A concurrent
+    // request must still await persistence even if that token is already fresh.
+    if (account._refreshPromise) return account._refreshPromise;
 
     // Single-writer baton: a worker without the lease NEVER rotates a single-use
     // refresh token (doing so would invalidate the lease holder's token →
@@ -6300,16 +6967,35 @@ export class AccountManager {
 
     if (!force && !isTokenExpiringSoon(account.expiresAt)) return true;
 
-    // Coalesce concurrent refreshes
-    if (account._refreshPromise) return account._refreshPromise;
-
+    const target = {
+      name: account.name, provider: account.provider, codexAuth: account.codexAuth,
+      accountUuid: account.accountUuid, organizationUuid: account.organizationUuid, codexAccountId: account.codexAccountId,
+      oauthClientId: account.oauthClientId, credential: account.credential, refreshToken: account.refreshToken,
+    };
+    // Profile reads can fill missing Claude metadata while the same grant is
+    // rotating. Known identity fields must remain stable, and the grant must
+    // still match before writing the returned tokens.
+    const matchesClaudeIdentity = () => target.provider === 'anthropic'
+      && (!target.accountUuid || sameUser(account, target))
+      && (!target.organizationUuid || account.organizationUuid === target.organizationUuid);
+    const currentAccount = () => this.accounts[account.index] === account && account.provider === target.provider
+      && account.codexAuth === target.codexAuth && account.codexAccountId === target.codexAccountId
+      && (matchesClaudeIdentity() || (target.accountUuid ? sameAccountIdentity(account, target)
+        : !account.accountUuid && account.organizationUuid === target.organizationUuid));
+    const sameGrant = () => account.credential === target.credential && account.refreshToken === target.refreshToken;
     account._refreshPromise = (async () => {
       console.log(`[alPool] Refreshing token for account "${account.name}"...`);
       // Record the token we're rotating FROM so the persistence layer's
       // generation guard can detect another writer having already advanced it.
-      account._refreshedFrom = account.refreshToken;
+      account._refreshedFrom = target.refreshToken;
+      account._refreshedAccessFrom = target.credential;
       try {
-        const newTokens = await this._refreshAccessToken(account.refreshToken);
+        const newTokens = target.codexAuth === 'native' ? await this._refreshNativeCodexToken(target)
+          : target.provider === 'codex' ? await this._refreshOpenAIToken(target)
+            : await this._refreshAccessToken(target.refreshToken);
+        if (!currentAccount()) return false;
+        if (!sameGrant()) return true;
+        if (target.codexAuth === 'native') rememberNativeRefresh(account, newTokens);
         account.credential = newTokens.accessToken;
         account.refreshToken = newTokens.refreshToken;
         account.expiresAt = newTokens.expiresAt;
@@ -6329,12 +7015,14 @@ export class AccountManager {
         // refresh failure (which would latch refreshDead on a working account), so
         // guard the await too.
         try {
-          await this._onTokenRefresh?.(accountIndex, newTokens);
+          await this._onTokenRefresh?.(account.index, newTokens, { account, target, refreshedFrom: target.refreshToken });
         } catch (persistErr) {
           console.error(`[alPool] Token persist raised unexpectedly for "${account.name}": ${persistErr?.message || persistErr}`);
         }
-        return true;
+        return currentAccount();
       } catch (err) {
+        if (!currentAccount()) return false;
+        if (!sameGrant()) return true;
         console.error(`[alPool] Token refresh failed for "${account.name}": ${err.message}`);
         // Only mark as error if the access token is actually expired;
         // a failed proactive refresh shouldn't kill a still-valid token
@@ -6344,9 +7032,9 @@ export class AccountManager {
             // failure (fetch failed / timeout) → short fixed cooldown so it auto-recovers
             // when the network returns. A retryable HTTP status (429 / 5xx from the OAuth
             // endpoint) is server-side → keep the exponential backoff.
-            this.markTransientFailure(accountIndex, `token_refresh_${err.status || 'network'}`, { network: !err.status });
+            this.markTransientFailure(account.index, `token_refresh_${err.status || 'network'}`, { network: !err.status });
           } else {
-            this.markAuthFailed(accountIndex, err.status || 401, 'token_refresh_failed');
+            this.markAuthFailed(account.index, err.status || 401, 'token_refresh_failed');
             // The refresh TOKEN itself was rejected (invalid_grant) — permanent until
             // browser re-auth. Latch so ensureTokenFresh + the prober stop retrying a
             // dead token. Set ONLY here (a rejected refresh), never in markAuthFailed
@@ -6391,10 +7079,11 @@ export class AccountManager {
   /**
    * Update a specific account's OAuth tokens (e.g. after intercepting a token refresh).
    */
-  updateAccountTokens(accountIndex, { accessToken, refreshToken, expiresAt }) {
+  updateAccountTokens(accountIndex, { accessToken, refreshToken, expiresAt }, { persist = true } = {}) {
     const account = this.accounts[accountIndex];
     if (!account || account.type !== 'oauth') return;
 
+    const target = { ...account };
     account.credential = accessToken;
     if (refreshToken) account.refreshToken = refreshToken;
     account.expiresAt = expiresAt;
@@ -6405,11 +7094,11 @@ export class AccountManager {
     // claim org and the claim backoff (finding 10).
     this._forgetClaimState(account.name);
     console.log(`[alPool] Updated tokens for account "${account.name}"`);
-    this._onTokenRefresh?.(accountIndex, {
+    if (persist) this._onTokenRefresh?.(accountIndex, {
       accessToken,
       refreshToken: account.refreshToken,
       expiresAt: account.expiresAt,
-    });
+    }, { account, target, refreshedFrom: target.refreshToken });
   }
 
   /**
@@ -6424,6 +7113,11 @@ export class AccountManager {
       provider: acctData.provider || (acctData.type === 'provider' ? 'provider' : 'anthropic'),
       accountUuid: acctData.accountUuid || null,
       organizationUuid: acctData.organizationUuid || null,
+      oauthClientId: acctData.oauthClientId || null,
+      codexAuth: acctData.codexAuth || null,
+      codexAccountId: acctData.codexAccountId || null,
+      codexModels: acctData.codexModels || null,
+      autoRedeemReset: acctData.autoRedeemReset,
       credential: acctData.accessToken || acctData.authToken || acctData.apiKey,
       upstream: acctData.upstream || null,
       authHeader: acctData.authHeader || null,
@@ -6728,7 +7422,8 @@ export class AccountManager {
     return this.accounts.filter(a => !a.remote).map(a => {
       const quota = {};
       for (const f of PERSISTED_QUOTA_FIELDS) quota[f] = a.quota[f];
-      const out = { accountUuid: a.accountUuid, organizationUuid: a.organizationUuid, name: a.name, quota };
+      const out = { accountUuid: a.accountUuid, organizationUuid: a.organizationUuid, name: a.name, quota,
+        ...(a.provider === 'codex' ? { provider: 'codex' } : {}) };
       // OUTSIDE-USAGE flag survives restart (red-team R1.2): a restart is exactly
       // when a leak's cards are most at risk — remediation rotates keys and
       // restarts the pool, and the in-memory flag would vanish mid-remediation.
@@ -6752,6 +7447,20 @@ export class AccountManager {
     });
   }
 
+  restoreProbeRetryDeadlines(saved) {
+    if (!Array.isArray(saved)) return;
+    for (const account of this.accounts) {
+      if (account.remote) continue;
+      const prior = saved.find(row => this._sameIdentity(row, account))?.quota;
+      if (prior && Object.hasOwn(prior, 'probeRetryAt')) {
+        const now = Date.now();
+        const live = restoredProbeRetryAt(account.quota.probeRetryAt, now);
+        const final = restoredProbeRetryAt(prior.probeRetryAt, now);
+        account.quota.probeRetryAt = Math.max(live ?? 0, final ?? 0) || null;
+      }
+    }
+  }
+
   /**
    * Restore quota learned in a previous run, matched to accounts by identity.
    * Stale windows are not special-cased — _clearExpiredQuotas wipes any restored
@@ -6765,6 +7474,7 @@ export class AccountManager {
       for (const f of PERSISTED_QUOTA_FIELDS) {
         if (match.quota[f] != null) account.quota[f] = match.quota[f];
       }
+      account.quota.probeRetryAt = restoredProbeRetryAt(account.quota.probeRetryAt);
       // Only keep a restored utilization that carries a clearable reset window.
       // A stale value with no reset can't be cleared by _clearExpiredQuotas and
       // could otherwise pin the account unavailable until the first live response.
@@ -6773,12 +7483,14 @@ export class AccountManager {
       // Drop restored scoped entries lacking a clearable reset window — they can't
       // be expired by _clearExpiredQuotas and would otherwise pin an account
       // unavailable-for-family until the first live probe.
-      if (account.quota.scopedWeekly && typeof account.quota.scopedWeekly === 'object') {
-        for (const [fam, e] of Object.entries(account.quota.scopedWeekly)) {
-          if (!e || e.resetAt == null) delete account.quota.scopedWeekly[fam];
+      if (account.provider === 'codex') expireLegacyCodexSession(account.quota, Date.now());
+      for (const field of ['scopedWeekly', 'codexScopedFiveHour']) {
+        const entries = account.quota[field];
+        if (entries && typeof entries === 'object') {
+          for (const [family, e] of Object.entries(entries)) {
+            if (!e || e.resetAt == null) delete entries[family];
+          }
         }
-      } else {
-        account.quota.scopedWeekly = {};
       }
       // We already know this account's weekly window, so it isn't "probing".
       if (account.quota.unified7dReset != null) account.probing = false;
@@ -6789,7 +7501,7 @@ export class AccountManager {
       // usability is re-derived by the next live check (C5 gates on usableNow
       // from the LIVE response; a restored entry may be hours old).
       if (match.resetGrants && !account.resetGrants) {
-        account.resetGrants = { ...match.resetGrants, stale: true };
+        account.resetGrants = { ...match.resetGrants, stale: true, restored: true };
       }
       if (match.resetCards && !account.resetCards) {
         account.resetCards = { ...match.resetCards, stale: true };
@@ -6936,22 +7648,50 @@ export class AccountManager {
   syncRemoteMirrors(link) {
     if (!link) return;
     // probeDown (the 5 s dead-link probe) benches the link exactly like a failed poll.
-    const rows = link.lastError || link.probeDown || link.lastOkAt == null ? [] : (link.status?.accounts || []);
+    const offline = Boolean(link.lastError || link.probeDown || link.lastOkAt == null);
+    const rows = offline ? [] : (link.status?.accounts || []);
+    if (offline) {
+      const peer = this._remoteProviderCache.get(link.name);
+      if (peer) peer.offline = true;
+    } else {
+      const providers = new Map();
+      for (const [name, raw] of Object.entries(link.status?.ownedProviderCache || {})) {
+        const snapshot = readCacheSnapshot(raw);
+        if (snapshot?.source) providers.set(name, snapshot);
+      }
+      this._remoteProviderCache.set(link.name, { providers, offline: false });
+    }
     const seen = new Set();
     for (const ra of rows) {
       if (ra.remote) continue;                 // never mirror a mirror (no chained hops)
-      if (ra.enabled === false) continue;      // benched on the cloud = not offered
+      const cache = readCacheSnapshot(ra.accountCache);
+      // A disabled account with measured traffic still belongs in the historical
+      // view, but can never acquire a lease. Older peers omit these rows.
+      if (ra.enabled === false && !cache?.windows.all) continue;
       const name = `${ra.name} ☁`;
-      seen.add(name);
-      let a = this.accounts.find(x => x.remote && x.name === name);
+      const provider = ra.provider || (ra.type === 'provider' ? 'provider' : 'anthropic');
+      const identity = remoteAccountIdentity(ra);
+      const candidates = this.accounts.filter(x => x.remote?.linkName === link.name &&
+        x.remote.remoteName === ra.name && x.provider === provider);
+      let a = candidates.find(x => this.capacityIdentity(x) === identity);
+      const previousCodexQuota = identity && provider === 'codex' ? a?.quota : null;
+      if (!a && identity) a = candidates.find(x => !this.capacityIdentity(x));
+
       if (!a) {
+        let internalName = name;
+        if (this.accounts.some(row => row.name === name)) {
+          internalName = `${ra.name} (${link.name}) ☁`;
+          if (this.accounts.some(row => row.name === internalName)) internalName = `${ra.name} (${link.name} #${this.accounts.length + 1}) ☁`;
+        }
         this.addAccount({
-          name, type: ra.type === 'oauth' ? 'oauth' : (ra.type === 'provider' ? 'provider' : ra.type),
+          name: internalName, type: ra.type === 'oauth' ? 'oauth' : (ra.type === 'provider' ? 'provider' : ra.type),
           provider: ra.provider, profiles: ra.type === 'provider' ? ['all'] : ['claude', 'all'],
+          priority: ra.provider === 'codex' ? 30 : undefined,
           configSourced: true, runtime: false,
         });
         a = this.accounts[this.accounts.length - 1];
       }
+      seen.add(a.index);
       a.remote = { linkName: link.name, remoteName: ra.name, url: link.url, key: link.key, link };
       a.credential = null; a.refreshToken = null;
       // M2: keep the cloud's uuid OFF accountUuid so uuid-first matchers (config
@@ -6960,7 +7700,20 @@ export class AccountManager {
       a.remoteUuid = ra.accountUuid || null;
       a.remoteOrganizationUuid = ra.organizationUuid || null;
       a.provider = ra.provider || a.provider;
-      a.quota = { ...emptyQuota(), ...(ra.quota || {}) };
+      a.codexAuth = ra.codexAuth || null;
+      a.codexModels = ra.codexModels || null;
+      a.codexResetCredits = ra.codexResetCredits || null;
+      a.remoteCodexResetOpportunity = ra.codexResetOpportunity || null;
+      a.autoRedeemReset = ra.autoRedeemReset;
+      // On a rolling upgrade, an old worker can answer a poll after a newer
+      // worker already identified this account's meters. Compare provider-read
+      // times (not poll times) before replacing the newer quota snapshot.
+      const incoming = ra.quota || {};
+      const staleLegacy = previousCodexQuota?.codexSharedFiveHourVerified === true
+        && incoming.codexSharedFiveHourVerified !== true
+        && (previousCodexQuota.lastProbeOkSentAt || previousCodexQuota.lastProbeOkAt || 0) >= (incoming.lastProbeOkSentAt || incoming.lastProbeOkAt || 0);
+      if (!staleLegacy) a.quota = { ...emptyQuota(), ...incoming };
+      if (a.provider === 'codex') expireLegacyCodexSession(a.quota, Date.now());
       a.status = ra.status || 'active';
       a.refreshDead = Boolean(ra.refreshDead);
       // The CLOUD's cooldown (additive export; an older cloud omits it = none). Kept off
@@ -6982,12 +7735,10 @@ export class AccountManager {
       a.resetCards = rr.resetCards;
       a.resetGrants = rr.resetGrants;
       a.capLift = rr.capLift;
-      a.remoteMonthlyPriceUSD = Number.isFinite(ra.monthlyPriceUSD) ? ra.monthlyPriceUSD : null;
       a.remoteTank = ra.tank || null;
       a.remoteKeyFp = ra.keyFingerprint || null;
       a.remoteCycles = ra.cycles || null;
       a.remoteOpen = ra.open || null;
-      a.remotePlan = sanitizePlan(ra.plan);
       // Other teammates' live load on this cloud account (remote inFlight minus our
       // own leases) — so the balancer sees the account as busy as it really is.
       a._remoteOtherLoad = Math.max(0, (ra.inFlight || 0) - (a.inFlight || 0));
@@ -7000,9 +7751,11 @@ export class AccountManager {
       a._remoteOwnAtSync = a.inFlight || 0;
       a._remotePinLimit = Number.isFinite(ra.pinBusyAt) ? ra.pinBusyAt : null;
       a._remoteLoad = ra.load || null;
+      a._remoteCacheWindows = cache;
+      a._remoteCacheOffline = false;
       a._remoteWallHolding = ra.wallHolding === true;
       a.probing = false;
-      a.enabled = true;
+      a.enabled = ra.enabled !== false;
     }
     // A cloud account that left the cloud (or a down link): drop the mirror so
     // routing never targets it. Rows with in-flight leases drain first.
@@ -7011,7 +7764,10 @@ export class AccountManager {
     // is disabled in place (out of routing, hidden from the list) and revived when
     // it reappears.
     for (const a of this.accounts) {
-      if (a.remote && a.remote.linkName === link.name && !seen.has(a.name)) a.enabled = false;
+      if (a.remote && a.remote.linkName === link.name && !seen.has(a.index)) {
+        a.enabled = false;
+        a._remoteCacheOffline = true;
+      }
     }
   }
 
@@ -7100,15 +7856,17 @@ export class AccountManager {
   }
 
   /** C6: record a claim FAILURE — backoff per (account, grantId) 15m/30m/1h, cap 6h.
-   *  Shared state with the prober path (same maps). Returns the wait ms. */
-  noteClaimFailure(accountName, grantId, now = Date.now()) {
+   *  A later provider Retry-After takes precedence within the six-hour cap. Both claim paths share the deadline. */
+  noteClaimFailure(accountName, grantId, now = Date.now(), retryAt = 0) {
     const key = `${accountName}:${grantId}`;
     if (!this._claimTries) this._claimTries = new Map();
     if (!this._claimRetryUntil) this._claimRetryUntil = new Map();
     const tries = (this._claimTries.get(key) || 0) + 1;
     this._claimTries.set(key, tries);
     const steps = CLAIM_BACKOFF_STEPS_MS;
-    const waitMs = Math.min(CLAIM_BACKOFF_CAP_MS, steps[Math.min(tries - 1, steps.length - 1)]);
+    const policyWait = steps[Math.min(tries - 1, steps.length - 1)];
+    const providerWait = Number.isFinite(retryAt) ? retryAt - now : 0;
+    const waitMs = Math.min(CLAIM_BACKOFF_CAP_MS, Math.max(policyWait, providerWait));
     this._claimRetryUntil.set(key, now + waitMs);
     return { tries, waitMs };
   }
@@ -7129,7 +7887,7 @@ export class AccountManager {
   async tryReactiveClaim(account, { kind, weeklyUtil: _weeklyUtil = null }, now = Date.now()) {
     if (!account) return false;
     if (account.remote || account.poolBenchedBy || account.enabled === false) return false;
-    if (!account.credential || account.type !== 'oauth') return false;
+    if (!account.credential || account.type !== 'oauth' || account.provider === 'codex') return false;
     // C6 (finding 1): ONE claim per wall — after a claim, only a probe SENT after
     // it may show the wall again. Repeated 429s on the same wall never re-claim.
     // The general wall counts only claims that cleared it (red-team r4 #2): after a
@@ -7187,7 +7945,10 @@ export class AccountManager {
         // counts as the general wall's claim (r3 #3, r4 #3: one claim per wall). Only
         // one that CLEARS it retires the hold (r5 #1): a give-back returns just what
         // the model used, and the live reading retires the hold once a probe sees it.
-        if (appliesTo(grant).includes('general')) account.lastGeneralClaimAt = account.lastClaimAt;
+        if (appliesTo(grant).includes('general')) {
+          account.lastGeneralClaimAt = account.lastClaimAt;
+          this.noteRoutingRefill?.(account, 'wk', account.lastClaimAt);
+        }
         if (clearsGeneralWeekly(grant)) account.lastFullGeneralClaimAt = account.lastClaimAt;
         this.noteGrantClaimed(account, grant.id);
         // Clear the wall this claim refills.
@@ -7200,7 +7961,7 @@ export class AccountManager {
         console.log(`[reset-grant] ${account.name}: grant ${grant.id} claimed reactively (${kind === 'weekly' ? 'weekly 429 at the wall' : `${kind} scoped 429`})`);
         return true;
       }
-      const { tries, waitMs } = this.noteClaimFailure(account.name, grant.id, now);
+      const { tries, waitMs } = this.noteClaimFailure(account.name, grant.id, now, r?.retryAt);
       console.log(`[reset-grant] ${account.name}: reactive claim FAILED ${grant.id} (try ${tries}, next attempt in ${Math.round(waitMs / 60000)}min): ${r?.error}`);
       this.endCapLift(account.index, 'reactive claim failed');
       return true;   // attempted
@@ -7212,9 +7973,39 @@ export class AccountManager {
     }
   }
 
+  // Record paired fields from this vendor observation; an older reset stamp in
+  // account.quota cannot establish which window a newly received reading covers.
+  observeRoutingQuota(account, window, reading, sentAt = null) {
+    if (account.remote || account.poolBenchedBy || !reading || window !== capacityKpiWindow(account)) return;
+    if (!Number.isFinite(reading.utilization) || !Number.isFinite(reading.resetAt)) return;
+    this.routingCapacity.observe({
+      owner: this._localCacheKeys(account)[0], window, resetAt: reading.resetAt,
+      utilization: reading.utilization, observedAt: sentAt ?? Date.now(),
+      enabled: account.enabled !== false,
+      lastClaimAt: account.lastGeneralClaimAt ?? account.lastFullGeneralClaimAt,
+      freshForMs: Math.max(180_000, 3 * (this.quotaProbeIntervalMs || 0)),
+    });
+  }
+
+  noteRoutingRefill(account, window, at = Date.now()) {
+    if (!account.remote && window === capacityKpiWindow(account)) {
+      this.routingCapacity.markRefill(this._localCacheKeys(account)[0], at);
+    }
+  }
+
+  routingReport(now = Date.now()) {
+    if (!this._routingReport || now - this._routingReport.asOf >= 1000 || now < this._routingReport.asOf) {
+      this._routingReport = buildRoutingReport(this, now);
+    }
+    return this._routingReport;
+  }
+
   getStatus() {
     const now = Date.now();
     return {
+      // Owner-only means a linked pool never re-exports an upstream total.
+      ownedProviderCache: this._ownedProviderCache(now),
+      routingAnalytics: this.routingReport(now),
       // Running version + npm update state (set at startup by maybeCheckForUpdate).
       // null until the check resolves; `current` is known even offline.
       version: this.versionInfo || null,
@@ -7236,7 +8027,7 @@ export class AccountManager {
       // Overall cache / move / bounce / wait figures — the SAME merge the TUI Cache line
       // uses (mirror rows: cache + served from the serving pool's export, edge-only
       // fields from this pool's own events), plus edge client outcomes.
-      efficiency: { last15m: this.efficiencyOverall('last15m', now), last1h: this.efficiencyOverall('last1h', now) },
+      efficiency: { last15m: this.efficiencyOverall('last15m', now), last1h: this.efficiencyOverall('last1h', now), last24h: this.efficiency24h(now) },
       clientOutcomes: { last15m: this.clientOutcomeSummary(15 * 60_000, now), last1h: this.clientOutcomeSummary(60 * 60_000, now) },
       switchThreshold: this.switchThreshold,
       routing: {
@@ -7249,6 +8040,11 @@ export class AccountManager {
         name: a.name,
         type: a.type,
         provider: a.provider,
+        ...(a.provider === 'codex' ? { codexAuth: a.codexAuth,
+          codexModels: a.quota?.codexModels ?? a.codexModels,
+          autoRedeemReset: a.remote ? a.autoRedeemReset : a.autoRedeemReset === true,
+          codexResetOpportunity: a.remote ? null : this.codexResetOpportunity?.(a, now) || null,
+          codexResetCredits: a.enabled === false ? null : a.quota?.codexResetCredits ?? a.codexResetCredits ?? null } : {}),
         enabled: a.enabled,
         poolBenchedBy: a.poolBenchedBy || null,
         remote: Boolean(a.remote),
@@ -7278,9 +8074,7 @@ export class AccountManager {
               ceiling: a.remote ? (a.capLift.ceiling ?? null) : this._capLiftCeiling(a, 'wk', now) }
           : { active: false },
         giveBack: a.giveBack ?? null,
-        // Capacity-page inputs for linked pools (a mirror has no credential and no
-        // local cycles): this pool's plan price and measured tanks, per window.
-        monthlyPriceUSD: a.remote ? null : this.monthlyPriceFor(a),
+        // Linked operators can observe utilization without receiving commercial terms.
         tank: a.remote ? null : (() => {
           const pick = w => { const t = this.capacity?.tankStats(a.name, w);
             return t ? { avg: t.avg, n: t.n, prev: t.prev, last: t.last, lowerBound: t.lowerBound } : null; };
@@ -7294,10 +8088,7 @@ export class AccountManager {
         accountUuid: a.type === 'oauth' ? (a.accountUuid || null) : null,
         organizationUuid: a.type === 'oauth' ? (a.organizationUuid || null) : null,
         keyFingerprint: (a.type === 'provider' && a.credential) ? credentialFp(a.credential) : null,
-        // Plan config (display-only) + this pool's closed cycles per window so a linked
-        // pool can UNION history instead of picking one ledger (bounded: 12 weekly /
-        // 60 session). 
-        plan: a.remote ? null : (a.plan || null),
+        // Share bounded cycle observations for merging both workers’ history.
         cycles: a.remote ? null : {
           wk: this.capacity?.exportCycles(a.name, 'wk', 12) || [],
           ses: this.capacity?.exportCycles(a.name, 'ses', 60) || [],
@@ -7340,6 +8131,7 @@ export class AccountManager {
         pinBusyAt: a.remote ? null : this._pinBusyLimit(a),
         // A cloud row's cache figures as the SERVING pool exported them (team-wide on
         // that account); null on an older cloud or a local row.
+        accountCache: a.remote ? null : this._ownerCacheWindows(a, now),
         teamEfficiency: a.remote ? {
           last15m: a._remoteLoad?.last15m?.efficiency ?? null,
           last1h: a._remoteLoad?.last1h?.efficiency ?? null,

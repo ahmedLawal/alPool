@@ -180,6 +180,14 @@ export class ControlService {
     return providerIndex >= 0 ? { array: 'providers', index: providerIndex } : null;
   }
 
+  // Describes one account edit so the persister changes only those fields on
+  // disk instead of replacing the whole account list from memory, which would
+  // overwrite unrelated edits made on disk since the pool last read the file.
+  _accountChange(location, before, fields) {
+    const after = fields ? this.config[location.array][location.index] : null;   // null fields = delete
+    return { collection: location.array, before, after, fields: fields || [] };
+  }
+
   async _setRoutingMode(mode) {
     if (!ROUTING_MODES.has(mode)) throw new ControlError(`Invalid routing mode: ${mode}`);
     if (!this.am.setProviderRoutingMode(mode)) throw new ControlError(`Could not set routing mode: ${mode}`);
@@ -230,6 +238,7 @@ export class ControlService {
     const location = this._configLocation(account);
     const previous = account.enabled;
     const previousRouting = this.config.routing;
+    const before = location ? { ...this.config[location.array][location.index] } : null;
 
     if (location?.array === 'accounts') {
       this.config.accounts[location.index].enabled = enabled;
@@ -243,7 +252,7 @@ export class ControlService {
     }
     this.am.setAccountEnabled(index, enabled);
     try {
-      if (location) await this.persistConfig();
+      if (location) await this.persistConfig(this._accountChange(location, before, ['enabled']));
     } catch (error) {
       this.am.setAccountEnabled(index, previous);
       if (location) this.config[location.array][location.index].enabled = previous;
@@ -266,10 +275,11 @@ export class ControlService {
     const location = this._configLocation(account);
     const previous = account.capUtilization ?? null;
     if (location) {
+      const before = { ...this.config[location.array][location.index] };
       if (cap == null) delete this.config[location.array][location.index].capUtilization;
       else this.config[location.array][location.index].capUtilization = cap;
       try {
-        await this.persistConfig();
+        await this.persistConfig(this._accountChange(location, before, ['capUtilization']));
       } catch (error) {
         if (previous == null) delete this.config[location.array][location.index].capUtilization;
         else this.config[location.array][location.index].capUtilization = previous;
@@ -292,10 +302,11 @@ export class ControlService {
     const location = this._configLocation(account);
     if (!location) throw new ControlError(`Account "${name}" comes from a running session and cannot be renamed.`);
     const previousName = account.name;
+    const before = { ...this.config[location.array][location.index] };
     this.config[location.array][location.index].name = next;
     if (this.config.routing?.preferredAccount === previousName) this.config.routing.preferredAccount = next;
     try {
-      await this.persistConfig();
+      await this.persistConfig(this._accountChange(location, before, ['name']));
       account.name = next;
     } catch (error) {
       this.config[location.array][location.index].name = previousName;
@@ -316,17 +327,22 @@ export class ControlService {
     const previousRouting = this.config.routing;
     this.am.setAccountEnabled(index, false);
     const [removed] = this.config[location.array].splice(location.index, 1);
+    let removedOnDisk = false;
     if (this.config.routing?.preferredAccount === account.name) {
       this.config.routing = { mode: 'automatic', preferredAccount: null };
     }
     try {
-      await this.persistConfig();
+      await this.persistConfig(this._accountChange(location, { ...removed }, null));
+      removedOnDisk = true;
       if (!this.am.removeAccount(index)) throw new ControlError(`Account "${name}" became active before deletion completed.`, 409, 'account_busy');
     } catch (error) {
       this.config[location.array].splice(location.index, 0, removed);
       this.config.routing = previousRouting;
       this.am.setAccountEnabled(index, previousEnabled);
-      await this.persistConfig().catch(() => {});
+      // Only put the entry back on disk if the removal actually reached it.
+      if (removedOnDisk) {
+        await this.persistConfig({ collection: location.array, before: null, after: { ...removed }, fields: [] }).catch(() => {});
+      }
       throw error;
     }
     return this._success(`Deleted "${name}"`);
