@@ -382,13 +382,64 @@ ChatGPT-hosted connectors use separate APIs.
 
 Codex quota and reset times appear in the account views whenever OpenAI
 reports the corresponding window. The account reset column shows how many
-unused credits are saved for later. Use **Accounts → r** on a local Codex
-account to inspect its free banked resets or confirm a redemption. Press
-**a** in that reset inventory to opt that account into automatic redemption,
-or set `autoRedeemReset: true` on its account entry. Newly added accounts start
-with automatic redemption off. MaxPool applies its shared weekly reset policy
-after a fresh quota reading, including its rules for expiring banked resets and
-an approaching natural refill.
+unused credits are saved for later and when the soonest one expires (`~11h`,
+`~3d`, or `~never` when every credit is confirmed non-expiring). A count with
+no date means the pool has not read the credit details recently. Cloud rows show
+the same, without any credit identifiers. Use **Accounts → r** on a local Codex
+account to inspect its free banked resets or confirm a redemption.
+
+Automatic redemption is on for every locally owned native Codex account unless
+you turn it off: press **a** in the reset inventory, or set `autoRedeemReset: false`
+on its account entry. An explicit off is never overridden. MaxPool applies its
+shared weekly reset policy after a fresh quota reading:
+
+- **A confirmed credit lifts the usage cap.** While an account holds a confirmed,
+  spendable credit and automatic resets are on, its cap does not apply (the same
+  lift Claude grants and z.ai cards get), so the reserve the cap keeps is restored
+  by the reset instead of being held back from the pool. Within a day of the free
+  weekly refill the cap returns.
+- **It fires at 100 percent.** The credit is spent when the weekly limit is fully
+  used. MaxPool keeps routing to the account until the provider itself refuses
+  it, then spends the credit straight away, so an account that reads 99.9
+  percent is never left blocked with a credit unspent. A usage cap is your
+  reservation, not the provider's limit: a cap that binds never spends a credit.
+  The credit lifts the cap instead.
+- **It waits while other accounts have room.** At least two other compatible
+  accounts per held reset with ample weekly and session headroom carry the load
+  instead, however far the free refill is. The hold ends the moment that room is
+  gone. A credit that would expire before the free refill is never held for it.
+
+The same rules apply to every automatic reset, for every provider (Claude grants,
+Codex credits and GLM cards), through one shared planner:
+
+- **Plan ahead in the last day.** While a weekly reset has less than a day to
+  live, work is steered to its account so it can reach 100 percent on its own
+  before the reset expires. That steering leaves the account's 5-hour cost alone:
+  a busy session still makes it an expensive pick. A reset with more than a day
+  left never steers.
+- **Last resort in the last 30 minutes.** If the account is still below 100
+  percent, the reset is spent within 30 minutes of expiring, as long as at least
+  30 percent of the week is used. A failed attempt inside those 30 minutes is
+  retried about every five minutes, whether the spend was a last resort or the
+  routine one at 100 percent. A free refill that arrives before the reset expires
+  makes it worthless, so the reset is kept then. Most Claude grants can only ever
+  be used at the limit (the listing marks them so); those are never spent early.
+- **GLM weekly cards** at 100 percent wait for z.ai's free weekly refill only when
+  that refill lands in less than a day, the card will still be valid after it,
+  and at least two other compatible GLM accounts have room right now. Otherwise
+  the card is spent at once. A weekly refusal from z.ai spends the card at once
+  too, without waiting for the next quota check.
+- **GLM 5-hour cards** are spent only when the 5-hour window is at 100 percent and
+  the week is not. A full week is not something a 5-hour card can clear, so the
+  card waits for the weekly refill or a weekly card. A 5-hour card is never spent
+  early because it is about to expire.
+- **What happened to each reset** shows on the accounts screen, on a `Resets` line
+  under the accounts (and on the web screen): spent at 100 percent, spent as last
+  resort with the share of the week used, or expired unused. The share is rounded
+  down, so a spend below the limit never reads as 100 percent. A weekly refusal
+  and a manual spend are identified separately. If a reset disappears and the
+  provider does not confirm it expired unused, its outcome is unknown. Each
+  window shows its latest outcome from the last seven days. No Slack alert is sent.
 
 Token counts requested on the ChatGPT route are estimates. Claude Code
 Remote Control can steer the same running terminal session from a browser
@@ -528,7 +579,7 @@ TEAMCLAUDE_CONFIG=./my-config.json alpool server
     "weeklySoftThreshold": 0.65,
     "weeklyReserveThreshold": 0.85,
     "weeklyCriticalThreshold": 0.95,
-    "weeklyExhaustedThreshold": 0.999,
+    "weeklyExhaustedThreshold": 1.0,
     "weeklyBurnDebtWeight": 0.6
   },
   "retry": {

@@ -17,6 +17,7 @@ import { describeLinkError } from './pool-link.js';
 import { normalizeRemoteResets, resolveStickyBusyBudget } from './account-manager.js';
 import { appliesTo } from './claude-reset-grants.js';
 import { LISTING_FRESH_MS } from './reset-timing.js';
+import { resetOutcomeLabel } from './reset-policy.js';
 import { cacheUsageLabel, cacheUsageState } from './usage-label.js';
 import { subscriptionTermsFor } from './subscription-terms.js';
 
@@ -172,6 +173,13 @@ const MRST_W = 11;         // 'MRst' column (model resets) — FIXED width (fits
                            // a variable width ('0' vs '1~21d') shifted every quota bar per row.
 const ARST_W = 7;          // 'ARst' column (account-level resets) — FIXED width (fits '1~118d?'); owner 2026-11-15: model and
                            // account resets in ONE mixed cell read as confusing, so they are two aligned columns.
+// '5hR' column (five-hour reset cards) — FIXED width (fits '2~3d?'). Owner 2026-11-27:
+// five-hour cards may be spent, "and they should probably have their own column". The
+// cell is BLANK for every account the column does not apply to (anything but a z.ai
+// account); a z.ai account with a fresh listing and no card shows a dim 0, and one
+// whose listing is missing or stale shows nothing green. It is shown only where it fits
+// (see show5hColumn): from 139 columns, so it never squeezes a quota bar.
+const FIVE_HOUR_RST_W = 5;
 const ROW_PREFIX = '    '; // ' ' + sel(1) + cur(1) + ' ' — 4 cols before the name
 
 // Human provider name for the accounts-table "Provider" column. account.provider
@@ -200,6 +208,16 @@ function providerLabel(a) {
  * load fields (Now/15m/1h) stay inline per row — they're row-type-dependent and
  * begin at a variable offset — so the header stops after the Quota group label.
  */
+/** Whether the five-hour-card column is shown at this terminal width. It takes its own
+ *  fixed width plus the gap after it, so it is shown only where that costs nothing
+ *  else: MEASURED against barLayout — below 139 columns it would shrink the quota bars
+ *  (120: 13→10) or drop the Fable bar outright (127), and an 80-column terminal already
+ *  has no spare cell. From 139 every bar keeps its full width with the column present.
+ *  Below it the accounts table is exactly what it was. */
+const FIVE_HOUR_COL_FITS_W = 139;
+const show5hColumn = W => W >= FIVE_HOUR_COL_FITS_W;
+const fiveHourColSpan = W => (show5hColumn(W) ? FIVE_HOUR_RST_W + 1 : 0);
+
 function acctHeader(W) {
   const quota = W >= 88 ? 'Quota (used% · resets-in)' : 'Quota';
   return ROW_PREFIX
@@ -210,6 +228,7 @@ function acctHeader(W) {
     + 'Status'.padEnd(STATUS_W) + ' '
     + 'MRst'.padEnd(MRST_W) + ' '
     + 'ARst'.padEnd(ARST_W) + ' '
+    + (show5hColumn(W) ? '5hR'.padEnd(FIVE_HOUR_RST_W) + ' ' : '')
     + quota;
 }
 
@@ -233,7 +252,7 @@ function lpadVis(s, w) {
  * When no account reports a session window, the session bar is left out: the
  * weekly bar always shows and the Fable bar joins it from 112 columns.
  */
-const barStart = width => ROW_PREFIX.length + nameWidth(width) + 1 + CACHE_W + 1 + WHERE_W + 1 + PROVIDER_W + 1 + STATUS_W + 1 + MRST_W + 1 + ARST_W + 1 + 'Ses '.length;
+const barStart = width => ROW_PREFIX.length + nameWidth(width) + 1 + CACHE_W + 1 + WHERE_W + 1 + PROVIDER_W + 1 + STATUS_W + 1 + MRST_W + 1 + ARST_W + fiveHourColSpan(width) + 1 + 'Ses '.length;
 const BAR_GAP = '  Wk  '.length;
 const BAR_MIN_W = 5;
 const BAR_MAX_W = 20;
@@ -297,6 +316,56 @@ function truncLine(s, w) {
   return vw(s) > w ? truncate(s, w) : s;
 }
 
+// How far back the accounts screen lists what became of each automatic reset.
+const RESET_OUTCOME_SHOWN_MS = 7 * 24 * 3600_000;
+
+function agoLabel(ms) {
+  const minutes = Math.max(1, Math.round(ms / 60_000));
+  if (minutes < 60) return `${minutes}m ago`;
+  const hours = Math.round(minutes / 60);
+  return hours < 24 ? `${hours}h ago` : `${Math.round(hours / 24)}d ago`;
+}
+
+/** The "Resets" line under the accounts table (owner 2026-11-28): what became of each
+ *  account's latest automatic reset — spent at 100%, spent as last resort with the share
+ *  of the window used, or expired unused. Weekly resets, five-hour cards and per-model
+ *  grants; newest first, last seven days, as many as fit. Null when nothing to show. */
+export function resetOutcomesLine(accounts, width, now = Date.now()) {
+  const items = [];
+  for (const a of accounts || []) {
+    // A cloud mirror carries the holder's own outcomes in its status export.
+    if (!a || a.enabled === false) continue;
+    for (const [window, o] of Object.entries(a.resetOutcomes || {})) {
+      if (!o || !Object.hasOwn(RESET_OUTCOME_WINDOWS, window)) continue;
+      const label = resetOutcomeLabel(o);
+      // An expiry is stamped at the reset's own end, which the pool may see hours later;
+      // the line says when it was SEEN (seenAt), so a fresh observation never reads "7d ago".
+      const at = Number.isFinite(o.seenAt) ? o.seenAt : o.at;
+      if (!label || !Number.isFinite(at) || now - at > RESET_OUTCOME_SHOWN_MS || at > now + 60_000) continue;
+      const name = String(a.name).replace(/[\x00-\x1f\x7f-\x9f]/g, '');
+      items.push({ at, text: `${name} ${RESET_OUTCOME_WINDOWS[window]}${label}, ${agoLabel(now - at)}` });
+    }
+  }
+  if (!items.length) return null;
+  items.sort((x, y) => y.at - x.at);
+  const head = ' Resets  ';
+  let line = head;
+  let shown = 0;
+  for (const it of items) {
+    const next = (shown ? line + ' · ' : line) + it.text;
+    // The first entry is cut to fit like every other one; width counts visible cells.
+    if (!shown && vw(next) > width - 1) return dim(truncLine(next, Math.max(0, width - 2)) + '…');
+    if (vw(next) > width - 1 && shown) break;
+    line = next;
+    shown++;
+  }
+  return shown ? dim(line) : null;
+}
+
+const RESET_OUTCOME_WINDOWS = Object.freeze({
+  weekly: '', '5h': 'five-hour card ', model: 'model grant ',
+});
+
 function fitLine(s, w) {
   const v = vw(s);
   if (v > w) return truncate(s, w);
@@ -322,17 +391,69 @@ function resetSummary(account) {
   return account.quota?.codexResetCredits ?? account.codexResetCredits;
 }
 
-function codexResetCells(account, now = Date.now()) {
+/** The expiry part of a Codex reset cell: `~11h` / `~3d` for the soonest expiring
+ *  credit, `~never` when every credit is confirmed non-expiring, nothing when the pool
+ *  does not know (no recent read of the credit rows). Unknown and non-expiring must
+ *  never look alike. `expiry` is the sanitized summary — counts and times only. */
+function codexExpirySuffix(expiry, now) {
+  if (!expiry || !(expiry.count > 0)) return '';
+  if (expiry.earliestExpiresAt == null) return '~never';
+  const left = expiry.earliestExpiresAt - now;
+  if (!(left > 0)) return '';
+  const days = left / 86400_000;
+  return days < 1 ? `~${Math.max(1, Math.round(days * 24))}h` : `~${Math.max(1, Math.round(days))}d`;
+}
+
+function codexResetCells(account, now = Date.now(), expiry = null) {
   const reset = resetSummary(account);
   let label = '-';
   if (account.enabled !== false && Number.isInteger(reset?.available) && reset.available >= 0) {
     label = String(reset.available);
+    // Only a count that exists can have an expiry; a count of none shows none.
+    const suffix = reset.available > 0 ? codexExpirySuffix(expiry, now) : '';
+    if ((label + suffix).length <= ARST_W) label += suffix;
     const stale = reset.stale || account.refreshDead || account.subscriptionGone
       || (reset.checkedAt != null && now - reset.checkedAt > LISTING_FRESH_MS);
-    if (stale) label += '?';
+    if (stale && (label + '?').length <= ARST_W) label += '?';
+    if (stale) label = gray(label);
     else label = reset.available > 0 ? green(label) : gray(label);
   }
   return rpad(gray('-'), MRST_W) + ' ' + rpad(label, ARST_W);
+}
+
+/** The five-hour-card cell ('5hR') — owner 2026-11-27: five-hour cards "should have
+ *  their own column, and they should show nothing where they don't apply".
+ *  Four DIFFERENT facts, never shown alike:
+ *    blank        the column does not apply — anything but a z.ai account
+ *    dim 0        a z.ai account whose card listing is fresh and shows NO 5h card
+ *    n~3d green   n live five-hour cards, soonest expiry first (spendable now)
+ *    n? grey      cards seen, but the listing is stale or old: a count we cannot vouch for
+ *    ? grey       a z.ai account whose card listing was never read (unknown — NOT a zero)
+ *  A disabled account shows blank too: its cards are not ours to spend, so a count would
+ *  imply otherwise. */
+function fiveHourResetCell(account, now = Date.now()) {
+  const blank = ' '.repeat(FIVE_HOUR_RST_W);
+  if (!account || account.provider !== 'zai' || account.enabled === false) return blank;
+  const rc = account.resetCards;
+  if (!rc || !Array.isArray(rc.fiveHour)) return rpad(gray('?'), FIVE_HOUR_RST_W);
+  const stale = rc.stale === true || account.refreshDead || account.subscriptionGone
+    || (rc.checkedAt != null && now - rc.checkedAt > LISTING_FRESH_MS);
+  const live = rc.fiveHour.filter(c => c && !c.expired && (c.expiresAt == null || c.expiresAt > now));
+  if (!live.length) {
+    // No card. A stale "no card" is still a zero worth showing, but never in green.
+    const text = rpad(stale ? gray('0?') : gray('0'), FIVE_HOUR_RST_W);
+    return text;
+  }
+  let soonest = Infinity;
+  for (const c of live) if (c.expiresAt != null && c.expiresAt < soonest) soonest = c.expiresAt;
+  let text = String(live.length);
+  if (soonest !== Infinity) {
+    const days = (soonest - now) / 86400_000;
+    text += days < 1 ? `~${Math.max(1, Math.round(days * 24))}h` : `~${Math.max(1, Math.round(days))}d`;
+  }
+  if (text.length > FIVE_HOUR_RST_W) text = String(live.length);
+  if (stale && (text + '?').length <= FIVE_HOUR_RST_W) text += '?';
+  return rpad(stale ? gray(text) : green(text), FIVE_HOUR_RST_W);
 }
 
 function codexLoginArgs(cli, name, account) {
@@ -758,7 +879,7 @@ export function applyProviderEnabledToConfig(config, name, enabled) {
   return { changed: true, previous };
 }
 
-export const __tuiTest = { applyProviderEnabledToConfig, formatReset, quotaLabel, bar, emptyBar, scopedWeeklyBar, barLayout, strip, loadText, countdown, acctHeader, fitLine, providerLabel, weeklyPolicyText, capText, capEffectivePct, codexLoginArgs };
+export const __tuiTest = { applyProviderEnabledToConfig, formatReset, quotaLabel, bar, emptyBar, scopedWeeklyBar, barLayout, strip, loadText, countdown, acctHeader, fitLine, providerLabel, weeklyPolicyText, capText, capEffectivePct, codexLoginArgs, codexResetCells, codexExpirySuffix, fiveHourResetCell, show5hColumn, barStart };
 
 function timestamp() {
   return new Date().toLocaleTimeString('en-US', { hour12: false });
@@ -2157,33 +2278,34 @@ export class TUI {
     this.selIdx = selectable.includes(this.am.currentIndex) ? this.am.currentIndex : selectable[0];
   }
 
-  // Real am.accounts indices in DISPLAY order: non-provider (Claude/OAuth/apikey)
-  // accounts first, providers (GLM/Kimi fallback) last, stable within each group.
+  // Real am.accounts indices in DISPLAY order, as a sorted VIEW: the caller gets
+  // original indices and the canonical array is never mutated (routing and every
+  // index-keyed action keep addressing the row they always did).
+  //
+  // Sort keys, in order (owner 2026-10-29 and 2026-11-28):
+  //   1. Where — local rows first, cloud rows after.
+  //   2. The provider the row SHOWS (the Provider column label), alphabetical.
+  //      Same-provider rows stay together, as they have since 2026-08-17 — now by
+  //      name rather than by the order the family first appeared in the config.
+  //   3. The account name the row SHOWS (a cloud row is named like the account,
+  //      without its internal uniqueness suffix), alphabetical, case-insensitive.
+  // Because the keys are things the user can see, the order does not depend on the
+  // order accounts were added or re-logged in.
   // The single source of truth for row order — the render loop AND selection nav
-  // both iterate it, so the highlight can never desync from the visible list. The
-  // canonical am.accounts array order is never mutated (routing/index actions safe).
+  // both iterate it, so the highlight can never desync from the visible list.
   _displayOrder() {
-    const nonProv = [];
-    const prov = [];
-    this.am.accounts.forEach((a, i) => (a.type === 'provider' ? prov : nonProv).push(i));
-    // GROUP providers by family (all GLM together, all Kimi together). Providers land
-    // in the config array in the order they were ADDED, so a GLM account added after a
-    // Kimi rendered below it — same-provider accounts split across the table (reported
-    // 2026-08-17: "accounts need to be grouped by provider... you shouldn't be mixing
-    // Anthropic with Z.ai and Moonshot"). Stable: group by first-seen order, preserving
-    // the within-family order and never reordering OAuth rows.
-    const familyFirstSeen = new Map();
-    for (const idx of prov) {
-      const fam = this.am.accounts[idx].provider || 'other';
-      if (!familyFirstSeen.has(fam)) familyFirstSeen.set(fam, []);
-      familyFirstSeen.get(fam).push(idx);
-    }
-    const provGrouped = [...familyFirstSeen.values()].flat();
-    // Owner 2026-10-29: Where is the PRIMARY grouping — local rows first, cloud rows
-    // after — and the existing ordering (providers grouped by family, OAuth as-added)
-    // stays intact WITHIN each group.
-    const all = [...nonProv, ...provGrouped];
-    return [...all.filter(i => !this.am.accounts[i].remote), ...all.filter(i => this.am.accounts[i].remote)];
+    const accounts = this.am.accounts;
+    return accounts
+      .map((a, i) => ({
+        i,
+        where: a.remote ? 1 : 0,
+        prov: providerLabel(a),
+        name: String(a.remote ? (a.remote.remoteName || a.name) : a.name).toLowerCase(),
+      }))
+      // Array.prototype.sort is stable, so rows that tie on every key (e.g. `Bob` and
+      // `bob`) keep their canonical array order — the order never flips on a re-login.
+      .sort((x, y) => x.where - y.where || x.prov.localeCompare(y.prov) || x.name.localeCompare(y.name))
+      .map(k => k.i);
   }
 
   _selectableIndexes(action) {
@@ -2346,7 +2468,8 @@ export class TUI {
           if (this.codexResets === state) await this._showCodexResets(state.account, notice);
         }, 'codexResets');
     } else if (k === 'a' && this.onSetCodexAutoRedeem) {
-      const enabled = state.account.autoRedeemReset === true;
+      // On unless the owner turned it off (an unset account is enrolled by default).
+      const enabled = state.account.autoRedeemReset !== false;
       this._confirm(enabled ? 'Turn off automatic resets?' : 'Allow automatic resets?',
         enabled ? 'Banked resets remain available for manual use.' : 'Allow the pool to redeem eligible resets for this account.',
         async () => {
@@ -3243,6 +3366,8 @@ export class TUI {
       if (hidden > 0) {
         lines.push(` ${dim(`… ${hidden} disabled account${hidden === 1 ? '' : 's'} hidden — press h to show`)}`);
       }
+      const outcomes = resetOutcomesLine(this.am.accounts, W);
+      if (outcomes) lines.push(outcomes);
       // The glossary FOOTER is gone (owner, 2026-08-27). A legend is a symptom: it
       // exists to decode a row that could not be read on its own. Every cell now
       // says what it means in words ("2 live · 17 req/hr", "quota 12m old ·
@@ -3364,7 +3489,7 @@ export class TUI {
     process.stdout.write(buf);
   }
 
-  _renderAcct(idx, bw, showBoth, showFable = showBoth, showSession = true, width = Infinity) {
+  _renderAcct(idx, bw, showBoth, showFable = showBoth, showSession = true, width = 100) {
     let a = this.am.accounts[idx];
     // A row benched by the duplicate guard renders the CLOUD's live copy (status,
     // bars, in-flight, request counts) — never the stale local snapshot. Identity
@@ -3380,13 +3505,14 @@ export class TUI {
       let resetsOverlay;
       if (r.resetGrants != null || r.resetCards != null || r.capLift != null) {
         const nr = normalizeRemoteResets(r);
-        resetsOverlay = { resetGrants: nr.resetGrants, resetCards: nr.resetCards, capLift: nr.capLift };
+        resetsOverlay = { resetGrants: nr.resetGrants, resetCards: nr.resetCards, capLift: nr.capLift, resetOutcomes: nr.resetOutcomes };
       } else {
         const prev = a._twinResetsOverlay || {};
         resetsOverlay = {
           resetGrants: prev.resetGrants ? { ...prev.resetGrants, stale: true } : null,
           resetCards: prev.resetCards ? { ...prev.resetCards, stale: true } : null,
           capLift: prev.capLift ?? null,
+          resetOutcomes: prev.resetOutcomes ?? null,
         };
       }
       a._twinResetsOverlay = resetsOverlay;   // remember for the next frame's fallback
@@ -3553,8 +3679,11 @@ export class TUI {
     // (expiresAt==null || expiresAt>now) — a frozen `expired` flag never keeps a
     // dead reset on screen (pre-mortem #18).
     let resetsCell;
+    // The five-hour-card column rides at the end of the reset cells on EVERY row, so all
+    // row types stay aligned. Blank (padded) where it does not apply or does not fit.
+    const fiveHourCol = show5hColumn(width) ? ' ' + fiveHourResetCell(a, Date.now()) : '';
     if (a.provider === 'codex') {
-      resetsCell = codexResetCells(a);
+      resetsCell = codexResetCells(a, Date.now(), this.am.codexResetExpiryFor?.(a, Date.now())) + fiveHourCol;
     } else {
       const now = Date.now();
       let general = 0;       // resetsLeft of general-weekly grants + live cards
@@ -3566,7 +3695,9 @@ export class TUI {
         const liveCard = c => c && !c.expired && (c.expiresAt == null || c.expiresAt > now);
         const rc = a.resetCards;
         if (rc) {
-          for (const c of [...(rc.fiveHour || []), ...(rc.weekly || [])]) {
+          // WEEKLY cards only. Five-hour cards have their OWN column (5hR, owner
+          // 2026-11-27) and are no longer folded into this account-level count.
+          for (const c of (rc.weekly || [])) {
             if (liveCard(c)) { general += 1; if (c.expiresAt != null && c.expiresAt < soonestG) soonestG = c.expiresAt; }
           }
         }
@@ -3605,10 +3736,15 @@ export class TUI {
       // Not-fresh (pre-mortem #15): stale listing, a dead account, or a check older
       // than 3x the grants cadence. An account that stopped being probed never gets
       // re-listed, so checkedAt alone would show a green count forever.
-      const freshGrants = a.resetGrants && a.resetGrants.stale !== true
-        && (a.resetGrants.checkedAt == null || now - a.resetGrants.checkedAt <= LISTING_FRESH_MS);
-      const freshCards = !a.resetCards || (a.resetCards.stale !== true
-        && (a.resetCards.checkedAt == null || now - a.resetCards.checkedAt <= LISTING_FRESH_MS));
+      // EACH listing is judged by what the account HAS (fixed 2026-11-27): a z.ai
+      // account holds CARDS and never a Claude grant listing, so `a.resetGrants` is
+      // null for it. The old `freshGrants = a.resetGrants && ...` was therefore false
+      // for every z.ai account, and a card listed this very sweep rendered grey with
+      // '?' — a fresh card that looked stale. A listing that does not apply to this
+      // provider is fresh by definition; one that exists and is old is not.
+      const listingFresh = l => !l || (l.stale !== true && (l.checkedAt == null || now - l.checkedAt <= LISTING_FRESH_MS));
+      const freshGrants = listingFresh(a.resetGrants);
+      const freshCards = listingFresh(a.resetCards);
       const notFresh = total > 0 && (!freshGrants || !freshCards || a.refreshDead || a.subscriptionGone);
 
       // Two cells (owner 2026-11-15): MRst = model-scoped resets, ARst = account-level.
@@ -3641,7 +3777,7 @@ export class TUI {
       const aCell = aN > 0
         ? renderCell(aCore, expirySuffix(aN, soonestG), aN, ARST_W, unknownOnly)
         : rpad(gray('0'), ARST_W);
-      resetsCell = mCell + ' ' + aCell;
+      resetsCell = mCell + ' ' + aCell + fiveHourCol;
     }
 
     if (a.type === 'provider') {
@@ -3712,7 +3848,7 @@ export class TUI {
     // still usable, "Fable maxed" (red) ONLY at genuine exhaustion. This is the
     // SAME predicate the router benches on (_scopedExhausted), so "maxed" renders
     // iff the model is actually benched — 90%/critical is no longer mislabelled.
-    const exhaustedFloor = this.am.scheduler?.weeklyExhaustedThreshold ?? 0.999;
+    const exhaustedFloor = this.am.scheduler?.weeklyExhaustedThreshold ?? 1;
     const reserveFloor = this.am.scheduler?.weeklyReserveThreshold ?? 0.85;
     const scopedTags = [];
     for (const [fam, e] of Object.entries(q.scopedWeekly || {})) {
@@ -4501,7 +4637,7 @@ export class TUI {
       case 'accounts':
         return ` ${bold('a')} Add account  ${bold('l')} Re-auth (browser)  ${bold('n')} Rename  ${bold('t')} Enable/disable  ${bold('u')} Usage cap  ${bold('v')} Check quota  ${bold('d')} Delete  ${bold('Esc')} Back`;
       case 'codexResets': {
-        const auto = this.onSetCodexAutoRedeem ? `  ${bold('a')} Auto: ${this.codexResets.account.autoRedeemReset ? 'on' : 'off'}` : '';
+        const auto = this.onSetCodexAutoRedeem ? `  ${bold('a')} Auto: ${this.codexResets.account.autoRedeemReset !== false ? 'on' : 'off'}` : '';
         const state = this.codexResets;
         const selectable = state.account.enabled !== false
           && canRedeemCodexCredit(state.credits[state.selected]);

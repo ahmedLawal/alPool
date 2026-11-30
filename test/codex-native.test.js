@@ -9,7 +9,9 @@ import {
 import { codexSpentWindows, parseCodexPlanType, parseCodexQuota } from '../src/codex-quota.js';
 import { fetchCodexUsage, normalizeCodexUsagePayload } from '../src/codex-usage.js';
 import { ResetCreditRedeemer, fetchResetCreditDetails, redeemableCredit } from '../src/codex-reset-credits.js';
-import { decideClaudeWithReason, decideCodexWithReason, HOLD_POOL_HAS_ROOM } from '../src/reset-policy.js';
+import {
+  decideClaudeWithReason, decideCodexWithReason, HOLD_POOL_HAS_ROOM,
+} from '../src/reset-policy.js';
 import { AccountManager } from '../src/account-manager.js';
 
 const authKey = 'https://api.openai.com/auth';
@@ -187,7 +189,7 @@ function resetFixture() {
   };
 }
 
-test('reset redemption is opt-in and a race or reload cannot consume a second credit', async () => {
+test('an explicit off keeps resets unspent, and a race or reload cannot consume a second credit', async () => {
   let now = resetNow;
   const owner = account({ quota: { unified7d: 1, unified7dReset: now + 1440 * minutes,
     codexWeeklyReadingAt: now } });
@@ -204,6 +206,8 @@ test('reset redemption is opt-in and a race or reload cannot consume a second cr
       return { code: 'reset', windowsReset: 1 };
     },
   };
+  // Automatic redemption is ON unless the owner turned it off; an explicit off wins.
+  owner.autoRedeemReset = false;
   const disarmed = new ResetCreditRedeemer(manager, options);
   assert.equal((await disarmed.maybeRedeemForPool([owner])).redeemed, false);
   assert.equal(requests.length, 0);
@@ -263,8 +267,15 @@ test('banked-reset reads distinguish unavailable, expired, and malformed credits
 });
 
 
-test('Codex credits use the subscription weekly wall, expiry, and natural-refill holds', () => {
-  const quota = { unified7d: 0.99, unified7dReset: resetNow + 23 * 60 * minutes,
+test('Codex credits use the subscription weekly wall (100%), and the natural-refill hold applies only there', () => {
+  // Final contract (owner, 2026-11-27): the wall is 100% — the router's bench. 0.99 and
+  // 0.999 used to BE the wall and claim a credit; both are below the limit now.
+  for (const used of [0.99, 0.999]) {
+    const below = account({ quota: { unified7d: used, unified7dReset: resetNow + 23 * 60 * minutes,
+      codexWeeklyReadingAt: resetNow, lastProbeOkAt: resetNow } });
+    assert.equal(decideCodexWithReason(below, [availableCredit], resetNow).action, null, `${used} is under the limit`);
+  }
+  const quota = { unified7d: 1, unified7dReset: resetNow + 23 * 60 * minutes,
     codexWeeklyReadingAt: resetNow, lastProbeOkAt: resetNow };
   const owner = account({ quota });
   const heldCredit = { ...availableCredit, expiresAt: resetNow + 60 * 60 * minutes };
@@ -279,12 +290,41 @@ test('Codex credits use the subscription weekly wall, expiry, and natural-refill
     ...sharedRoom, peersWithRoom: () => 1,
   }).action.reason, 'weekly at wall');
 
+  // BELOW 100% an expiring credit is NEVER spent (the "dying value" precaution is gone):
+  // 2h left on the credit, 23h to the refill — it dies unused rather than reset a 30% account.
   owner.quota.unified7d = 0.3;
   const expiring = { ...availableCredit, expiresAt: resetNow + 2 * 60 * minutes };
-  assert.equal(decideCodexWithReason(owner, [expiring], resetNow).reason, 'free refill <24h away');
+  assert.equal(decideCodexWithReason(owner, [expiring], resetNow).action, null, 'a credit dying in 2h at 30%: kept');
+  for (const used of [0.3, 0.45, 0.8, 0.99]) {
+    owner.quota.unified7d = used;
+    assert.equal(decideCodexWithReason(owner, [expiring], resetNow).action, null, `${used} used, credit dying in 2h: kept`);
+  }
+  owner.quota.unified7d = 1;
+
+  // AT 100% the hold reads the refill and the credit's life:
+  // Refill 6h out. A credit with 60h left outlives it: held while the pool has room.
+  owner.quota.unified7dReset = resetNow + 6 * 60 * minutes;
+  const after = hours => ({ ...availableCredit, expiresAt: resetNow + 6 * 60 * minutes + hours * 60 * minutes });
+  assert.equal(decideCodexWithReason(owner, [heldCredit], resetNow, sharedRoom).reason, HOLD_POOL_HAS_ROOM);
+  // One that dies 3h BEFORE the refill is spent now: a hold would lose it.
+  assert.equal(decideCodexWithReason(owner, [after(-3)], resetNow, sharedRoom).action.reason, 'weekly at wall');
+  // Boundaries around the refill: a credit that expires AT it, or within a day after it,
+  // cannot wait (it would sit at ~0% used and expire unspent) — spent now. One that keeps
+  // POLICY.dyingWindowMs (24h) of life after the refill waits.
+  assert.equal(decideCodexWithReason(owner, [after(0)], resetNow, sharedRoom).action.reason, 'weekly at wall');
+  assert.equal(decideCodexWithReason(owner, [after(10 / 60)], resetNow, sharedRoom).action.reason, 'weekly at wall',
+    'a credit dying 10 minutes after the refill is spent before it');
+  assert.equal(decideCodexWithReason(owner, [{ ...after(24), expiresAt: after(24).expiresAt - 1000 }],
+    resetNow, sharedRoom).action.reason, 'weekly at wall');
+  assert.equal(decideCodexWithReason(owner, [after(24)], resetNow, sharedRoom).reason, HOLD_POOL_HAS_ROOM);
+  // Refill 28h out (past a day): with room the long-lived credit is still held (R8).
   owner.quota.unified7dReset = resetNow + 28 * 60 * minutes;
-  assert.equal(decideCodexWithReason(owner, [expiring], resetNow).action.reason, 'dying value');
+  assert.equal(decideCodexWithReason(owner, [heldCredit], resetNow, sharedRoom).reason, HOLD_POOL_HAS_ROOM);
+  // Control: a credit with 60h left at 30% used is not spent, room or not.
+  owner.quota.unified7d = 0.3;
   assert.equal(decideCodexWithReason(owner, [heldCredit], resetNow).action, null);
+  // Freshness still gates a 100% reading.
+  owner.quota.unified7d = 1;
   owner.quota.codexWeeklyReadingAt = resetNow - 6 * minutes;
   assert.equal(decideCodexWithReason(owner, [expiring], resetNow).reason, 'probe not fresh');
 });
@@ -310,7 +350,7 @@ test('banked Pro resets are held during low usage and claimed when the weekly po
   assert.equal((await redeemer.maybeRedeemForPool([owner])).redeemed, false);
   assert.equal(summary.available, 3);
   assert.deepEqual(attempts, []);
-  owner.quota.unified7d = 0.99;
+  owner.quota.unified7d = 1;
   assert.equal((await redeemer.maybeRedeemForPool([owner])).redeemed, true);
   assert.deepEqual(attempts, [availableCredit.id]);
   assert.equal(owner.quota.codexResetCredits, null);
@@ -318,23 +358,28 @@ test('banked Pro resets are held during low usage and claimed when the weekly po
   assert.equal(owner.codexQuotaSentAt, owner.lastClaimAt);
 });
 
-test('Codex automatic expiry redemption uses the sweep while a request only reacts to the weekly wall', async () => {
+test('Codex sweep may list an expiring credit below 100%, but neither path spends it', async () => {
   const owner = account({ autoRedeemReset: true, quota: { unified7d: 0.4,
-    unified7dReset: resetNow + 30 * 60 * minutes, codexWeeklyReadingAt: resetNow } });
+    unified7dReset: resetNow + 30 * 60 * minutes, codexWeeklyReadingAt: resetNow,
+    codexResetCredits: { available: 1, checkedAt: resetNow } } });
   const expiring = { ...availableCredit, expiresAt: resetNow + 60 * minutes };
   const lifts = [];
   const manager = { accounts: [owner], ensureTokenFresh: async () => true, clearRateLimited: i => { lifts.push(i); return true; } };
   let consumed = 0;
   let listed = 0;
   const redeemer = new ResetCreditRedeemer(manager, {
-    now: () => resetNow, log() {}, usageFn: async () => ({}),
+    now: () => resetNow, log() {}, transactState: resetFixture().transactState,
+    usageFn: async () => ({ sevenDay: { utilization: 0, resetAt: owner.quota.unified7dReset } }),
     detailsFn: async () => { listed++; return { credits: [expiring] }; },
     consumeFn: async () => { consumed++; return { code: 'reset', windowsReset: 1 }; },
   });
   assert.equal((await redeemer.maybeRedeemForPool([owner], { reactive: true })).redeemed, false);
   assert.equal(listed, 0);
-  assert.equal((await redeemer.maybeRedeemForPool([owner])).redeemed, true);
+  assert.equal((await redeemer.maybeRedeemForPool([owner])).redeemed, false);
   assert.equal(listed, 1);
+  assert.equal(consumed, 0);
+  owner.quota.unified7d = 1;
+  assert.equal((await redeemer.maybeRedeemForPool([owner], { reactive: true })).redeemed, true);
   assert.equal(consumed, 1);
 });
 
@@ -364,6 +409,152 @@ test('Codex revalidates weekly usage after reserving and before consuming a cred
   assert.match(result.reason, /eligibility changed/);
   assert.equal(consumed, 0);
   assert.equal(fixture.value.pending, null);
+});
+
+// A credit that does not expire for a long time: only reaching the limit can spend it.
+const longCredit = { ...availableCredit, id: 'banked-credit-long', expiresAt: resetNow + 90 * 60 * minutes };
+
+// EXACT LIMIT (owner, 2026-11-27): the sweep takes no "early" inputs any more. A manager
+// that still supplies them is accepted and ignored, which these tests prove.
+function limitSweep(owner, { inputs = { weeklyCap: null, peerReturnAt: null }, rows = [longCredit], consumed = [] } = {}) {
+  const manager = { accounts: [owner], ensureTokenFresh: async () => true, codexResetEarlyInputs: () => inputs,
+    noteWallHold() {}, countPeersWithRoom: () => 0, clearRateLimited: () => false };
+  const redeemer = new ResetCreditRedeemer(manager, {
+    now: () => resetNow, log() {}, transactState: resetFixture().transactState,
+    detailsFn: async () => ({ credits: rows }),
+    usageFn: async () => ({ sevenDay: { utilization: 0.05, resetAt: owner.quota.unified7dReset } }),
+    consumeFn: async (_account, attempt) => { consumed.push(attempt.creditId); return { code: 'reset', windowsReset: 1 }; },
+  });
+  return { redeemer, consumed };
+}
+const nearOwner = (extra = {}, quota = {}) => account({ quota: { unified7d: 0.97,
+  unified7dReset: resetNow + 5 * 60 * minutes, codexWeeklyReadingAt: resetNow,
+  codexResetCredits: { available: 2, applicable: 1, checkedAt: resetNow }, ...quota }, ...extra });
+
+test('a sweep spends a confirmed credit only at the limit; enrolled by default, and an explicit off wins', async () => {
+  const off = nearOwner({ autoRedeemReset: false }, { unified7d: 1 });
+  const declined = limitSweep(off);
+  assert.equal((await declined.redeemer.maybeRedeemForPool([off])).redeemed, false);
+  assert.deepEqual(declined.consumed, [], 'an explicit off is never overridden');
+
+  // 97% used — the reading the old rule spent at. Nothing is spent, with or without the
+  // old early inputs.
+  const near = nearOwner();                       // autoRedeemReset unset = on
+  assert.equal(near.autoRedeemReset, undefined);
+  const kept = limitSweep(near);
+  assert.equal((await kept.redeemer.maybeRedeemForPool([near])).redeemed, false);
+  assert.deepEqual(kept.consumed, [], 'under the limit: the credit is kept');
+
+  const owner = nearOwner({}, { unified7d: 1 });
+  const spent = limitSweep(owner);
+  const result = await spent.redeemer.maybeRedeemForPool([owner]);
+  assert.equal(result.redeemed, true);
+  assert.equal(result.reason, 'weekly at wall');
+  assert.deepEqual(spent.consumed, [longCredit.id]);
+
+  // The count says credits exist, the rows say none can be spent: nothing is redeemed.
+  const countOnly = nearOwner({}, { unified7d: 1 });
+  const none = limitSweep(countOnly, { rows: [] });
+  assert.equal((await none.redeemer.maybeRedeemForPool([countOnly])).redeemed, false);
+  assert.deepEqual(none.consumed, []);
+});
+
+test('a sweep never spends because the OPERATOR cap binds, and never acts on the request-refusal path below the wall', async () => {
+  // 68% of a week used, held at a 70% cap. The old rule spent here "to keep the
+  // reservation". A cap is a reservation, not provider exhaustion: nothing is spent for it.
+  const capped = nearOwner({}, { unified7d: 0.68 });
+  const atCap = limitSweep(capped, { inputs: { weeklyCap: 0.7, peerReturnAt: null } });
+  assert.equal((await atCap.redeemer.maybeRedeemForPool([capped])).redeemed, false, 'a cap that binds is not the limit');
+  assert.deepEqual(atCap.consumed, []);
+  // Past its cap, still under the limit: still nothing.
+  const over = nearOwner({}, { unified7d: 0.72 });
+  const pastCap = limitSweep(over, { inputs: { weeklyCap: 0.7, peerReturnAt: null } });
+  assert.equal((await pastCap.redeemer.maybeRedeemForPool([over])).redeemed, false);
+  // The same account WITH a credit that dies in 2h is NOT spent either (final contract,
+  // 2026-11-27): expiry is not a reason to reset an account that is not full.
+  const dying = { ...availableCredit, id: 'banked-credit-dying', expiresAt: resetNow + 2 * 60 * minutes };
+  const keptDying = limitSweep(capped, { inputs: { weeklyCap: 0.7, peerReturnAt: null }, rows: [dying] });
+  assert.equal((await keptDying.redeemer.maybeRedeemForPool([capped])).redeemed, false, 'a dying credit below 100%: kept');
+  assert.deepEqual(keptDying.consumed, []);
+
+  // A request refusal acts at the weekly wall only (unchanged).
+  const refused = nearOwner();
+  const reactive = limitSweep(refused);
+  assert.equal((await reactive.redeemer.maybeRedeemForPool([refused], { reactive: true })).redeemed, false,
+    'a refusal acts at the weekly wall only');
+  const refusedAtWall = nearOwner({}, { unified7d: 1 });
+  const reactiveWall = limitSweep(refusedAtWall);
+  assert.equal((await reactiveWall.redeemer.maybeRedeemForPool([refusedAtWall], { reactive: true })).redeemed, true,
+    'at the wall a refusal spends');
+});
+
+test('through the sweep: the old "wait for a compatible account" inputs change nothing below the limit', async () => {
+  // 97.5% used, the week's refill 40h away — the exact shape the old rule held, then spent.
+  const owner = () => nearOwner({}, { unified7d: 0.975, unified7dReset: resetNow + 40 * 60 * minutes });
+  for (const peerReturnAt of [resetNow + 30 * minutes, resetNow + 90 * minutes, resetNow + 4 * 60 * minutes]) {
+    const o = owner();
+    const run = limitSweep(o, { inputs: { weeklyCap: null, peerReturnAt } });
+    assert.equal((await run.redeemer.maybeRedeemForPool([o])).redeemed, false, `peer in ${Math.round((peerReturnAt - resetNow) / 60000)}m: under the limit, kept`);
+    assert.deepEqual(run.consumed, []);
+  }
+});
+
+
+test('the expiry the table shows is counts and times only, distinguishes unknown from non-expiring, and is refreshed by a sweep', async () => {
+  const owner = account({ quota: { unified7d: 0.1, unified7dReset: resetNow + 40 * 60 * minutes,
+    codexWeeklyReadingAt: resetNow, codexResetCredits: { available: 2, checkedAt: resetNow } } });
+  const lifts = [];
+  const manager = { accounts: [owner], ensureTokenFresh: async () => true, clearRateLimited: i => { lifts.push(i); return true; } };
+  let rows = [
+    { id: 'secret-credit-a', title: 'Private title', status: 'available', supportedByPlan: true, expiresAt: resetNow + 5 * 60 * minutes },
+    { id: 'secret-credit-b', status: 'available', supportedByPlan: true, expiresAt: null },
+    { id: 'secret-spent', status: 'redeemed', supportedByPlan: true, expiresAt: resetNow + 60 * minutes },
+    { id: 'secret-unsupported', status: 'available', supportedByPlan: false, expiresAt: resetNow + 60 * minutes },
+  ];
+  let reads = 0;
+  const make = () => new ResetCreditRedeemer(manager, { now: () => resetNow, log() {}, usageFn: async () => ({}),
+    transactState: resetFixture().transactState,
+    detailsFn: async () => { reads++; return { credits: rows }; },
+    consumeFn: () => assert.fail('refreshing the table must not spend') });
+  const redeemer = make();
+  assert.equal(redeemer.expirySummary(owner), null, 'unknown before any read');
+  await redeemer.maybeRedeemForPool([owner]);     // 10% used: nothing to decide, the table still learns the dates
+  assert.equal(reads, 1);
+  const summary = redeemer.expirySummary(owner);
+  assert.deepEqual(summary, { checkedAt: resetNow, count: 2, earliestExpiresAt: resetNow + 5 * 60 * minutes });
+  assert.equal(JSON.stringify(summary).includes('secret'), false);
+  await redeemer.maybeRedeemForPool([owner]);
+  assert.equal(reads, 1, 'a fresh reading is not read again');
+  assert.equal(redeemer.expirySummary(owner, resetNow + 16 * minutes), null, 'an old reading is unknown again');
+
+  rows = [{ id: 'secret-never', status: 'available', supportedByPlan: true, expiresAt: null }];
+  const never = make();
+  await never.maybeRedeemForPool([owner]);
+  assert.deepEqual(never.expirySummary(owner), { checkedAt: resetNow, count: 1, earliestExpiresAt: null },
+    'confirmed non-expiring is a fact, not an unknown');
+  rows = [];
+  const empty = make();
+  await empty.maybeRedeemForPool([owner]);
+  assert.deepEqual(empty.expirySummary(owner), { checkedAt: resetNow, count: 0, earliestExpiresAt: null });
+
+  // No count of banked resets, no read; a failed read is retried later, not on every sweep.
+  const quiet = account({ quota: { ...owner.quota, codexResetCredits: { available: 0, checkedAt: resetNow } } });
+  let quietReads = 0;
+  const unread = new ResetCreditRedeemer({ accounts: [quiet], ensureTokenFresh: async () => true }, {
+    now: () => resetNow, log() {}, transactState: resetFixture().transactState,
+    detailsFn: async () => { quietReads++; return { credits: rows }; }, consumeFn: () => assert.fail('no spend') });
+  await unread.maybeRedeemForPool([quiet]);
+  assert.equal(quietReads, 0);
+  assert.equal(unread.expirySummary(quiet), null);
+  const failing = account({ quota: { ...owner.quota } });
+  let failures = 0;
+  const flaky = new ResetCreditRedeemer({ accounts: [failing], ensureTokenFresh: async () => true }, {
+    now: () => resetNow, log() {}, transactState: resetFixture().transactState,
+    detailsFn: async () => { failures++; return { error: 'HTTP 500' }; }, consumeFn: () => assert.fail('no spend') });
+  await flaky.maybeRedeemForPool([failing]);
+  await flaky.maybeRedeemForPool([failing]);
+  assert.equal(failures, 1);
+  assert.equal(flaky.expirySummary(failing), null);
 });
 
 test('Codex can hold for natural refill only when a fresh, entitled Codex peer has room', () => {
@@ -501,6 +692,64 @@ test('a failed persist followed by another native rotation keeps the older disk 
   assert.equal(await am.ensureTokenFresh(0, true), true);
   assert.equal(disk.refreshToken, afterBrowser.refreshToken);
   assert.equal(canPersistOAuthRefresh(account(old), afterBrowser, latestRotation), false, 'browser authorization starts a new lineage');
+});
+
+// A reset that dies BEFORE the free refill is spent at 100% — not held for a refill it
+// will never see. BELOW 100% the same dying reset is never spent (final contract,
+// 2026-11-27: no automatic reset below 100%, even if expiring).
+test('a Codex credit dying before the free refill: kept below 100%, claimed at 100%; one that outlives the refill waits for it', () => {
+  const owner = account({ quota: { unified7d: 0.3, unified7dReset: resetNow + 23 * 60 * minutes,
+    codexWeeklyReadingAt: resetNow, lastProbeOkAt: resetNow } });
+  const diesBeforeRefill = { ...availableCredit, expiresAt: resetNow + 2 * 60 * minutes };
+  assert.equal(decideCodexWithReason(owner, [diesBeforeRefill], resetNow).action, null, '30% used, dies in 2h: kept');
+  for (const used of [0.29, 0.8, 0.99, 0.999]) {
+    owner.quota.unified7d = used;
+    assert.equal(decideCodexWithReason(owner, [diesBeforeRefill], resetNow).action, null, `${used} used, dies in 2h: kept`);
+  }
+  // With the free refill far away nothing changes below 100% either.
+  owner.quota.unified7dReset = resetNow + 3 * 86400000;
+  assert.equal(decideCodexWithReason(owner, [diesBeforeRefill], resetNow).action, null);
+  // At 100%: a credit that dies before the refill (23h out) is claimed, peers or not.
+  owner.quota.unified7dReset = resetNow + 23 * 60 * minutes;
+  owner.quota.unified7d = 1;
+  const room = { listingCheckedAt: resetNow, peersWithRoom: () => 5, holdersInPool: () => 1 };
+  assert.equal(decideCodexWithReason(owner, [diesBeforeRefill], resetNow, room).action?.reason, 'weekly at wall');
+  // ...and one that OUTLIVES the refill waits for it while the pool has room.
+  const survives = { ...availableCredit, expiresAt: resetNow + 3 * 86400000 };
+  assert.equal(decideCodexWithReason(owner, [survives], resetNow, room).reason, HOLD_POOL_HAS_ROOM);
+});
+
+test('a Claude general grant dying before the free weekly refill: kept below 100%, claimed at 100%', () => {
+  const now = 1800000000000;
+  const base = { name: 'a', enabled: true,
+    quota: { unified7d: 0.5, unified7dReset: now + 18 * 60 * minutes, unified5h: 0.2, lastProbeOkAt: now } };
+  const grant = ends => ({ id: 'g1', usableNow: true, paused: false, expired: false, resetsLeft: 1, resetsTotal: 1,
+    endsAt: ends, clears: ['seven_day'], givesBackWeekly: false, blocking: false, unavailableReason: null, requiresLimit: false });
+  const listing = g => ({ grants: [g], nextGrantId: null, cooldownUntil: null, eligible: true, stale: false, checkedAt: now });
+  // 50% used: nothing is claimed, dying in 10h or outliving the refill by a day.
+  assert.equal(decideClaudeWithReason(base, listing(grant(now + 10 * 60 * minutes)), now).action, null, 'dies before the refill, 50% used: kept');
+  assert.equal(decideClaudeWithReason(base, listing(grant(now + 42 * 60 * minutes)), now).action, null);
+  // At 100%: the one dying before the refill is claimed now; the long-lived one waits
+  // for the free refill while the pool has room.
+  const full = { ...base, quota: { ...base.quota, unified7d: 1 } };
+  assert.equal(decideClaudeWithReason(full, listing(grant(now + 10 * 60 * minutes)), now).action?.reason, 'weekly at wall');
+  assert.equal(decideClaudeWithReason(full, listing(grant(now + 42 * 60 * minutes)), now, { peersWithRoom: () => 2 }).reason, HOLD_POOL_HAS_ROOM);
+});
+
+test('a Fable grant dying before the Fable refill: kept below 100%, claimed at 100%', () => {
+  const now = 1800000000000;
+  const base = { name: 'a', enabled: true,
+    quota: { unified7d: 0.4, unified7dReset: now + 4 * 86400000, unified5h: 0.2, lastProbeOkAt: now,
+      scopedWeekly: { fable: { utilization: 0.5, resetAt: now + 18 * 60 * minutes, isActive: true } } } };
+  const grant = ends => ({ id: 'f1', usableNow: true, paused: false, expired: false, resetsLeft: 1, resetsTotal: 1,
+    endsAt: ends, clears: ['seven_day_overage_included'], givesBackWeekly: false, blocking: false, unavailableReason: null, requiresLimit: false });
+  const listing = g => ({ grants: [g], nextGrantId: null, cooldownUntil: null, eligible: true, stale: false, checkedAt: now });
+  assert.equal(decideClaudeWithReason(base, listing(grant(now + 10 * 60 * minutes)), now).action, null, '50% Fable bucket: kept');
+  assert.equal(decideClaudeWithReason(base, listing(grant(now + 42 * 60 * minutes)), now).action, null);
+  // At 100%: the model wall claims (a model wall is never held on its own).
+  const full = { ...base, quota: { ...base.quota, scopedWeekly: { fable: { utilization: 1, resetAt: now + 18 * 60 * minutes, isActive: true } } } };
+  assert.equal(decideClaudeWithReason(full, listing(grant(now + 10 * 60 * minutes)), now).action?.reason, 'fable weekly at wall');
+  assert.equal(decideClaudeWithReason(full, listing(grant(now + 42 * 60 * minutes)), now).action?.reason, 'fable weekly at wall');
 });
 
 // Live 2026-11-27: the Codex path called clearRateLimited(), which did not exist, so a

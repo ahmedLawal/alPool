@@ -168,6 +168,24 @@ Findings from validation, all fixed in the merge:
 no file needed the suite's one retry). The native app was not changed by this merge, but it is
 rebuilt against it. Next merge: diff `src/index.js` around
 `persistLiveConfig` first; upstream and the fork both edit the settings writer.
+### 2026-11-30 · A missed health check never aborts a request the cloud is serving
+
+Owner-approved contract: a missed health check stops new requests going that way, but does not abort requests the cloud is already serving; hold and retry instead of showing an error. The incident log showed 601 DOWN verdicts in 18.7 hours (back UP after a median 24 s), 20,935 aborted requests and 2,962 soak refusals. A first design (a 90 s timer before the probe cuts everything) is superseded and removed: the probe no longer aborts any request. DOWN still takes the link's rows out of routing for new requests. A request ends only by its own result, its own first-byte or idle timer, its client leaving, or its request deadline. A request whose own connection fails is held and retried as before, never replayed after output reached the client.
+
+Network holds are bounded three independent ways: held time summed over the request's holds (120 s streaming, 45 s non-streaming; time on the wire is not charged, which fixes the once-stamped deadline that refused a second hold after 250 s), the number of holds (10, `MAXPOOL_NETWORK_MAX_HOLDS`, so zero-length holds cannot repeat until the client dies), and the request's lifetime against the client's absolute limit (25 min streaming ceiling, or the client's own deadline) less a 30 s reserve (`MAXPOOL_NETWORK_LIFETIME_RESERVE_MS`) so an honest error still reaches the client. The event log keeps 20 MiB x 10 files (`MAXPOOL_LOG_MAX_BYTES`, `MAXPOOL_LOG_GENERATIONS`); zero, negative or non-numeric values use the defaults. Branch: `fix/link-down-grace`; not released.
+
+### 2026-11-28 · Dashboards list accounts by shown provider, then shown name
+
+Owner asked for every account list on the laptop and cloud dashboards to read alphabetically: by the provider the row shows, then by the account name it shows, ignoring case. The terminal table and Capacity page (one shared `_displayOrder`) and both lists on the web page (this Mac, and each pool's cloud cards) now sort that way. Local rows still come before cloud rows (2026-10-29 ruling), and the sort runs inside each group. This supersedes "OAuth first, providers last" and the first-seen provider-family order (2026-08-17). On the web page, needs-login-first and switched-off-last no longer lead; they only break a tie between two cards with the same provider and name, and a card that needs login still turns red and is counted in the header.
+
+Display only: `_displayOrder` returns original indices from a sorted copy, so `am.accounts`, `account.index`, routing, selection and every action keep addressing the same row. The sort keys are things the user can see (a cloud row's shown name, not its internal `(link) ☁` suffix), and ties keep array order, so re-logging in does not reshuffle the list. Covered by `test/display-sort.test.js`, which exercises the real terminal render, the real selection keys and the real web page script against synthetic accounts, and by ten mutants of the sort keys that it kills. Branch: feat/display-sort-by-provider.
+
+### 2026-11-28 · Automatic resets: 100% or last resort; one expiry rule for every provider
+
+- `planExpiringReset` applies to spendable weekly resets across GLM, Claude and Codex. In the final 24 hours it directs more new work to the holder without discounting its session usage or concurrency limit. In the last 30 minutes it can spend a reset from 30% measured use, unless the free refill comes first. Claude grants requiring a limit and model-only grants never spend early.
+- Otherwise spend at measured 100% or a confirmed weekly refusal. A full session does not turn a partial week into a weekly refusal. For z.ai, monthly-only and unspecified code 1310 responses do not spend; the combined weekly/monthly wording needs the provider timestamp to match the account's fresh, nearly full weekly window. A five-hour card clears only its own full window. Failed eligible spends in the final half hour retry after five minutes, subject to the provider's cooldown.
+- At the weekly wall the GLM hold needs two compatible spare accounts and a refill less than a day away before the card ends. Claude and Codex retain their existing R8 hold: roomy peers per held account, a usable listing, and a grant that survives the refill by a day. Refusals expire on refill, spend or a successful request started after the refusal; an unstamped window has only a probe-fresh grace period.
+- The terminal and web accounts screens show the latest outcome per window, including linked accounts. Refusal-driven spends show the measured percentage separately. Mark expiry unused only when the provider confirms an unused row at expiry; disappearance alone is unknown. The account cache retains inventories and outcomes across restart. Status exports strip outcome IDs. No Slack alert.
 
 ### 2026-11-26 · Status line knows the real model for turns served through a linked pool
 
@@ -396,8 +414,8 @@ accounts could never reach their claim wall. Task:
 probe's SEND time (a probe sent before a claim cannot license another); a
 successful claim spends the reset in the stored listing at once; the reactive
 claim runs off the request (fire-and-forget, 10s abort) and a 401 defers to the
-sweep without backoff; no lift — and no dying-value claim — within 24h of the
-limit's free refill unless the reset itself dies first (D4); mirrors read the
+sweep without backoff; no lift within 24h of the limit's free refill unless the
+reset itself dies first (D4); mirrors read the
 holder's exported lift ceiling; the skip log prints the policy's own reason;
 claim state (cached org, backoff) is per login and cleared on re-login/removal;
 the give-back OR rule also holds for stored (normalized) grants. Timing constants

@@ -5,6 +5,43 @@ All notable changes to maxpool are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.24.130] - 2026-11-30
+
+### Changed
+
+- Give the dead-link case enough patience to be moved, and pin the short-deadline case
+
+### Fixed
+
+- Keep 20 MB x 10 of the event log so an incident's start survives
+- A missed tunnel health check no longer aborts requests the cloud is serving
+
+## [1.24.129] - 2026-11-28
+
+### Added
+
+- List accounts by shown provider, then shown name, on every dashboard
+
+### Changed
+
+- Wait for the reload worker to serve before asserting it serves
+
+## [1.24.128] - 2026-11-28
+
+### Added
+
+- Spend banked resets when the limit is reached, and 5-hour cards in their own column
+- Share expiry planning and last-resort redemption across account providers
+
+### Changed
+
+- Restore park-lift from live, move limit fixtures to the limit, begin the 100% rule
+- No automatic reset below 100%; refill hold with compatible spare accounts
+
+### Fixed
+
+- Keep reset display and worker-handoff checks deterministic
+
 ## [1.24.127] - 2026-11-27
 
 ### Fixed

@@ -52,7 +52,14 @@ test('Codex account rows show native quota and distinguish unknown and banked re
   const wideRow = strip(tui._renderAcct(1, 9, true, true, true, 160));
   assert.doesNotMatch(wideRow, /Fbl|Fable/i);
   assert.match(wideRow, /Wk/);
-  const row = () => strip(tui._renderAcct(1, bw, showBoth, showFable, showSession));
+  // The row is rendered at a STATED width. A Codex row has two forms: with room for
+  // the bars it shows `Wk <bar> 45%`, and without it the compact `Wk45%` (the
+  // 80-column screen row below). At the width-less fallback (100) the bars do not
+  // fit, so the wide form needs a width that fits them (≥115) but is still below
+  // the 139 where the 5hR column shifts the fixed cells (ARst would no longer
+  // sit at `col`, which is read from acctHeader(160)).
+  const width = 120;
+  const row = () => strip(tui._renderAcct(1, bw, showBoth, showFable, showSession, width));
   assert.equal(row().slice(col, col + 1), '-');
   assert.doesNotMatch(row(), /Tok |Req /, 'native subscriptions do not show API-key quota labels');
 
@@ -96,7 +103,8 @@ test('free reset inventory requires confirmation and refreshes after manual rede
   await tui._showCodexResets(account);
   assert.match(tui._renderCodexResets(10).map(strip).join('\n'), /3 banked resets/);
   assert.ok(strip(tui._renderFooter()).length <= 80);
-  assert.match(strip(tui._renderFooter()), /Auto: off/);
+  // Automatic resets are on unless the owner turned them off.
+  assert.match(strip(tui._renderFooter()), /Auto: on/);
 
   assert.doesNotMatch(tui._renderCodexResets(10).map(strip).join(' '), /Expired reset|Spent reset/);
   account.codexResetCredits.applicable = 0;
@@ -118,10 +126,18 @@ test('free reset inventory requires confirmation and refreshes after manual rede
   assert.equal(tui.mode, 'confirm');
   tui._key('y');
   await new Promise(resolve => setImmediate(resolve));
+  assert.equal(account.autoRedeemReset, false, 'turning it off is saved as an explicit off');
+  assert.deepEqual(calls.at(-1), ['auto', account.name, false]);
+  assert.match(strip(tui._renderFooter()), /Auto: off/);
+  tui._key('a');
+  tui._key('y');
+  await new Promise(resolve => setImmediate(resolve));
   assert.equal(account.autoRedeemReset, true);
   assert.deepEqual(calls.at(-1), ['auto', account.name, true]);
   assert.match(strip(tui._renderFooter()), /Auto: on/);
   await tui._showCodexResets(codex('Separate account', { quota: {} }));
+  assert.match(strip(tui._renderFooter()), /Auto: on/);
+  await tui._showCodexResets(codex('Opted out', { quota: {}, autoRedeemReset: false }));
   assert.match(strip(tui._renderFooter()), /Auto: off/);
   tui._key('esc');
   assert.equal(tui.mode, 'accounts');
