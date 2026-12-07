@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   setEventLogPath, appendEventLog, flushEventLog, redactSecrets,
-  installConsoleMirror, setConsoleStdoutSuppressed, rotateIfNeeded, subscribeEventLog,
+  installConsoleMirror, setConsoleStdoutSuppressed, subscribeEventLog,
   __resetEventLogForTest,
 } from '../src/event-log.js';
 

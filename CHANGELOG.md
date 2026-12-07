@@ -5,6 +5,46 @@ All notable changes to maxpool are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.24.134] - 2026-12-06
+
+### Changed
+
+- A stop during a streaming reply lets the reply finish
+- The stub upstream sends message_start so the pool really streams
+- Compare the streamed reply as the list of deltas it is
+
+### Documentation
+
+- Log the rotated-key self-heal decision
+
+### Fixed
+
+- A stop lets a streaming reply finish instead of cutting it after 15s
+- An idle pool reports zero active requests; the stream test reads whole events
+
+## [1.24.133] - 2026-12-06
+
+### Changed
+
+- A rotated key returns a key-rejected provider to service
+
+### Fixed
+
+- A rotated key returns a key-rejected GLM/Kimi account to service
+
+## [1.24.132] - 2026-12-02
+
+### Fixed
+
+- Report a full weekly allowance consistently in the text status command
+- Preserve the weekly status for other account types
+
+## [1.24.131] - 2026-12-02
+
+### Fixed
+
+- A throttle on a full week reads exhausted; exhausted is gray, reauth is red
+
 ## [1.24.130] - 2026-11-30
 
 ### Changed

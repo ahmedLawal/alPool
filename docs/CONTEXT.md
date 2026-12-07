@@ -25,6 +25,18 @@ suffix and the `maxpool status` window text to the owner's wording "slow connect
 names and log strings keep `link drop`; tests updated to the new wording.
 Branch: fix/cloud-drops-label.
 
+## 2026-12-06 — a rotated key returns a key-rejected account to service (v1.24.133)
+
+Context: rotating a z.ai key usually deletes the old key first. Every pool using it fails
+with 401 and `markAuthFailed` disables the account; the 30-min `refreshRotatedProviders`
+loop then loaded the new key but left `status: 'error'` until restart. On the Mokka cloud
+pool 16 of 17 z.ai accounts sat disabled for a day holding working keys (PR #29).
+Decision: when the rotation loop swaps in a new key it lifts a bench whose `lastError` is
+`auth_failed` or `secret-unresolved`. Link errors, rate limits and the user's `enabled`
+switch are untouched. Same release: nothing else.
+Consequences: key rotations self-heal within 30 min on 1.24.133+. A pool machine also needs
+read access to the secret: if access was removed, a restart leaves that account keyless.
+
 ## Current focus
 
 Ahmed's personal fork is branded alPool. The executable is `alpool`, the personal
@@ -168,6 +180,11 @@ Findings from validation, all fixed in the merge:
 no file needed the suite's one retry). The native app was not changed by this merge, but it is
 rebuilt against it. Next merge: diff `src/index.js` around
 `persistLiveConfig` first; upstream and the fork both edit the settings writer.
+
+### 2026-12-02 · A throttle on a full week reads "exhausted"; exhausted is gray, reauth is red
+
+Owner saw `throttled 23h` on an account whose weekly bar read 100% with 5d11h to refill. The 23h was the pool's own cool-down after Anthropic's weekly refusal (retry-after is capped at a day), and the status column's weekly check only relabelled rows that were otherwise `active`. Now a `throttled` row whose weekly window is full reads `exhausted` (a full 5h window reads `5h full`); a throttle with weekly room still shows its countdown. Colours follow who must act: `exhausted` (status column, the `Wk exhausted` tag, the web page's "Exhausted this week") is gray because it is a wait, and `reauth` / the `needs login` tag are red because only the user can fix them. `maxpool status` prints `exhausted` for the same case. Display only; routing is unchanged. Covered by `test/tui-exhausted-label.test.js` (fails on the previous code for every changed case). Branch: fix/exhausted-label-gray.
+
 ### 2026-11-30 · A missed health check never aborts a request the cloud is serving
 
 Owner-approved contract: a missed health check stops new requests going that way, but does not abort requests the cloud is already serving; hold and retry instead of showing an error. The incident log showed 601 DOWN verdicts in 18.7 hours (back UP after a median 24 s), 20,935 aborted requests and 2,962 soak refusals. A first design (a 90 s timer before the probe cuts everything) is superseded and removed: the probe no longer aborts any request. DOWN still takes the link's rows out of routing for new requests. A request ends only by its own result, its own first-byte or idle timer, its client leaving, or its request deadline. A request whose own connection fails is held and retried as before, never replayed after output reached the client.

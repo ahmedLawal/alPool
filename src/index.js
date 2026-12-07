@@ -120,6 +120,15 @@ function shutdownDrainMs(config) {
   return Math.max(1000, Number(config.shutdown?.drainTimeoutMs) || 15_000);
 }
 
+// The bound for a stop while a request is STILL STREAMING. `drainTimeoutMs` is the
+// quick-quit bound (a person leaving their own terminal under a request flood must not
+// hang), and it cut replies that were mid-stream when a pool serving other people was
+// stopped (2026-12-06: two replies cut 15 s after a machine stop). An open stream is
+// waited for up to this long instead.
+function streamDrainMs(config) {
+  return Math.max(1000, Number(config.shutdown?.streamDrainTimeoutMs) || 10 * 60_000);
+}
+
 // Wire up the persistent event log (default-on; disable with `eventLog: false` in
 // config). Sets the path + tees console.log/error to disk so routing, network
 // errors, cooldowns and reloads survive the in-memory TUI feed for later triage.
@@ -1183,6 +1192,7 @@ async function serverWorkerCommand() {
   // (where there are always active requests) instead of waiting indefinitely.
   // A second signal forces an immediate exit. Override via config.shutdown.drainTimeoutMs.
   const drainTimeoutMs = shutdownDrainMs(config);
+  const streamDrainTimeoutMs = streamDrainMs(config);
   const hooks = {
     redeemCodexForRequest: info => {
       if (!hasLease) return null;
@@ -1193,6 +1203,7 @@ async function serverWorkerCommand() {
     onRequestStart: (id, info) => {
       const accepted = restartController.requestStarted(id);
       if (accepted) {
+        accountManager.activeRequestCount = restartController.activeRequests.size;
         activityFeed.onRequestStart(id, info);
         tui?.onRequestStart(id, info);
       }
@@ -1206,6 +1217,7 @@ async function serverWorkerCommand() {
     onRequestFirstByte: (id) => { tui?.onRequestFirstByte(id); },
     onRequestEnd: (id, info) => {
       restartController.requestEnded(id);
+      accountManager.activeRequestCount = restartController.activeRequests.size;
       activityFeed.onRequestEnd(id, info);
       if (tui) {
         tui.onRequestEnd(id, info);
@@ -1495,7 +1507,9 @@ async function serverWorkerCommand() {
     })().catch(() => {});
 
     console.log(`\n[alPool] Draining shutdown (${reason}).`);
-    console.log(`[alPool] Stopped accepting new requests; waiting up to ${Math.ceil(drainTimeoutMs / 1000)}s for ${restartController.activeRequests.size} active request(s), then forcing exit. Press Ctrl-C again to force now.`);
+    const activeNow = restartController.activeRequests.size;
+    const waitingMs = activeNow > 0 ? Math.max(drainTimeoutMs, streamDrainTimeoutMs) : drainTimeoutMs;
+    console.log(`[alPool] Stopped accepting new requests; waiting up to ${Math.ceil(waitingMs / 1000)}s for ${activeNow} active request(s), then forcing exit. Press Ctrl-C again to force now.`);
 
     let done = false;
     let reportTimer = null;
@@ -1518,9 +1532,9 @@ async function serverWorkerCommand() {
     reportTimer.unref();
 
     timeoutTimer = setTimeout(() => {
-      console.error(`[alPool] Drain timeout after ${Math.ceil(drainTimeoutMs / 1000)}s; exiting with ${restartController.activeRequests.size} active request(s) still open.`);
+      console.error(`[alPool] Drain timeout after ${Math.ceil(waitingMs / 1000)}s; exiting with ${restartController.activeRequests.size} active request(s) still open.`);
       finish(cleanExitCode);
-    }, drainTimeoutMs);
+    }, waitingMs);
     timeoutTimer.unref();
 
     server.close(err => {
@@ -2565,7 +2579,17 @@ async function statusCommand() {
       const current = acct.name === data.currentAccount ? ' *' : '';
 
       console.log(`  ${acct.name} (${acct.type})${current}`);
-      console.log(`    Status:   ${acct.enabled === false ? 'disabled' : acct.status}`);
+      // Use the manager's quota verdict, not the percentage (Anthropic can still
+      // allow requests at 100%). A snapshot can outlive its weekly reset.
+      const weekCurrent = acct.quota && !(q.unified7dReset && Date.now() >= q.unified7dReset);
+      const anthropicOAuth = acct.type === 'oauth' && (acct.provider ?? 'anthropic') === 'anthropic';
+      const weeklyExhausted = weekCurrent && (anthropicOAuth && acct.weekly?.rawState != null
+        ? !acct.refreshDead && acct.weekly.rawState === 'exhausted'
+        // Other accounts and older servers retain their throttle-only display rule.
+        : acct.type !== 'provider' && acct.status === 'throttled' && q.unified7d >= 1);
+      const shownStatus = (acct.status === 'active' || acct.status === 'throttled') && weeklyExhausted
+        ? 'exhausted' : acct.status;
+      console.log(`    Status:   ${acct.enabled === false ? 'disabled' : shownStatus}`);
       console.log(`    Load:     current ${acct.load?.current?.inFlight || 0}/${acct.load?.current?.activeWeight || 0} weight, 15m ${formatLoadWindow(acct.load?.last15m)}, 1h ${formatLoadWindow(acct.load?.last1h)}`);
       if (acct.quotaSource === 'cloud-mirror') {
         console.log('    Quota:    from team pool (this local copy is benched)');
