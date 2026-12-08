@@ -1,4 +1,5 @@
 import { sameAccountIdentity } from './oauth.js';
+import { routingOverview } from './routing-report.js';
 
 const ROUTING_MODES = new Set([
   'balance',
@@ -80,8 +81,25 @@ export class ControlService {
         return { ...row, monthlyPriceUSD: this.am.monthlyPriceFor?.(a) ?? row.monthlyPriceUSD ?? null,
           capacity: row.remote ? { session: cloudWindow('ses'), weekly: cloudWindow('wk') } : row.capacity };
       }),
-      pools: (status.pools || []).map(row => ({ ...row,
-        callerWindows: this.am.poolLinks?.find(l => l.name === row.name)?.status?.callerWindows || {} })),
+      routingDiagnostics: routingOverview(status.routingAnalytics),
+      pools: (status.pools || []).map(row => {
+        const link = this.am.poolLinks?.find(l => l.name === row.name);
+        const downTimes = [link?.probeDownAt, link?.downSince].filter(Number.isFinite);
+        return {
+          ...row,
+          ok: row.ok && !link?.probeDown,
+          health: link ? {
+            probeDown: Boolean(link.probeDown),
+            missedProbes: link.probeMisses ?? 0,
+            failedStatusPolls: link.failStreak ?? 0,
+            lastProbeAt: link.lastProbeOkAt ?? null,
+            lastStatusAt: link.lastOkAt ?? null,
+            downSince: downTimes.length ? Math.min(...downTimes) : null,
+          } : null,
+          callerWindows: link?.status?.callerWindows || {},
+          routingDiagnostics: routingOverview(link?.status?.routingAnalytics),
+        };
+      }),
       clientRouting,
       upstreamSync,
       selfUpdate,

@@ -18,7 +18,10 @@ test('native macOS client is a SwiftUI IO layer over the control API', () => {
 test('macOS overview lists enabled accounts only', () => {
   const content = readFileSync(new URL('../macos/Sources/alPoolApp/ContentView.swift', import.meta.url), 'utf8');
   assert.match(content, /private var enabledAccounts:[\s\S]*snapshot\.accounts\.filter\(\\\.enabled\)/);
-  assert.match(content, /ForEach\(enabledAccounts\)/);
+  // Capacity lists the routed set: enabled accounts this pool serves itself.
+  const metrics = readFileSync(new URL('../macos/Sources/alPoolCore/OverviewMetrics.swift', import.meta.url), 'utf8');
+  assert.match(content, /snapshot\.routedAccounts\s*\.map \{ CapacityRow\(/);
+  assert.match(metrics, /var routedAccounts: \[AccountStatus\] \{\s*accounts\.filter \{ \$0\.enabled && \$0\.poolBenchedBy == nil \}/);
 });
 
 test('macOS overview supports compact account cards and traffic-light quota safety', () => {

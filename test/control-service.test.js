@@ -158,3 +158,43 @@ test('native controls cannot mutate a cloud mirror or its guarded local copy', a
   await assert.rejects(service.execute({ type: 'delete-account', payload: { name: 'claude' } }), error => error.code === 'cloud_managed');
   assert.equal(am.accounts[0].enabled, true);
 });
+
+test('native diagnostics distinguish dead probes from the last successful status poll', () => {
+  const { service, am } = fixture();
+  const report = {
+    version: 1, asOf: 1_800_000_000_000,
+    recent: { state: 'tight', requests: 30, queuedRequests: 4, pending: 2, capacityDenied: 1, observedMs: 900_000 },
+    service: { '1h': { requests: 30, queuedRequests: 4, queuedWaitP95Ms: 3_000, capacityDenied: 'invalid', completeCoverage: false } },
+    quotas: [{ name: 'glm', window: 'wk', cycles: [
+      { resetAt: 1_799_000_000_000, unusedFraction: 0 },
+      { resetAt: 1_799_999_000_000, unusedFraction: null },
+    ] }],
+  };
+  am.getStatus = () => ({
+    routingAnalytics: report,
+    pools: [{ name: 'Team', ok: true, lastError: null }, { name: 'Legacy', ok: true }],
+  });
+  am.poolLinks = [
+    { name: 'Team', probeDown: true, probeMisses: 3, lastProbeOkAt: 1_799_999_999_000,
+      probeDownAt: 1_800_000_000_000, lastOkAt: 1_799_999_980_000,
+      status: { routingAnalytics: { ...report, service: { '1h': { requests: 75 } } } } },
+    { name: 'Legacy', status: {} },
+  ];
+
+  const snapshot = service.snapshot();
+  const [team, legacy] = snapshot.pools;
+  assert.equal(team.ok, false);
+  assert.equal(team.health.lastStatusAt, 1_799_999_980_000);
+  assert.equal(team.health.downSince, 1_800_000_000_000);
+  assert.equal(team.health.missedProbes, 3);
+  assert.equal(team.routingDiagnostics.service['1h'].requests, 75);
+  assert.equal(snapshot.routingDiagnostics.service['1h'].queuedWaitP95Ms, 3_000);
+  assert.equal(snapshot.routingDiagnostics.service['1h'].capacityDenied, undefined);
+  assert.equal(snapshot.routingDiagnostics.recent.state, 'tight');
+  assert.equal(snapshot.routingDiagnostics.quotaResets[0].unusedFraction, 0);
+  assert.equal(legacy.routingDiagnostics, null);
+
+  am.poolLinks[0].probeDown = false;
+  am.poolLinks[0].probeDownAt = null;
+  assert.equal(service.snapshot().pools[0].ok, true);
+});

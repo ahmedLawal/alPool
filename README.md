@@ -89,7 +89,7 @@ expiry dates, and outside-usage warnings. Cloud mirrors and guarded local copies
 are read-only; manage them on their owning pool. The People page shows 24-hour,
 7-day, and 30-day caller usage separately for each pool. Capacity opens on the
 weekly view and includes the same estimated $/1M comparison as upstream (plan
-price divided by a weekly token tank, not an API billing rate).
+price divided by estimated monthly token capacity, not an API billing rate).
 
 Routing exposes the live pool/direct switch when rc-gate is reachable. It affects
 only rc-gate sessions; clients using `ANTHROPIC_BASE_URL` directly stay on the proxy.

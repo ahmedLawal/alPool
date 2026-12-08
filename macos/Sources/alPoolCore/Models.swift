@@ -15,6 +15,7 @@ public struct ControlSnapshot: Decodable, Sendable {
     public let clientRouting: ClientRoutingInfo?
     public let callerWindows: [String: PersonWindows]?
     public let pools: [PoolInfo]?
+    public let routingDiagnostics: RoutingDiagnostics?
     public let version: VersionInfo?
     public let upstreamSync: UpstreamSyncInfo?
     public let selfUpdate: SelfUpdateInfo?
@@ -204,6 +205,7 @@ public struct AccountStatus: Decodable, Identifiable, Sendable {
     /// nil for a pool-benched row: the cloud twin owns its quota (upstream fd94c72).
     public let quota: QuotaInfo?
     public let weekly: WeeklyInfo
+    public let weeklyRefused: Bool?
     public let usage: UsageInfo
     public let rateLimitedUntil: String?
 
@@ -225,11 +227,17 @@ public struct AccountStatus: Decodable, Identifiable, Sendable {
     /// True for a Codex login (a ChatGPT subscription), the backend's own marker for it.
     public var isCodex: Bool { provider == "codex" }
 
+    public var needsLogin: Bool { poolBenchedBy == nil && (refreshDead || status == "reauth") }
+
     public var displayStatus: String {
         if poolBenchedBy != nil { return "Served in cloud" }
+        if needsLogin { return enabled ? "Needs login" : "Disabled · Needs login" }
         if !enabled { return "Disabled" }
-        if refreshDead { return "Needs login" }
-        return status.capitalized
+        if status == "active" || status == "throttled" || status == "blocked" {
+            if weeklyRefused == true || usageWindows.weekMaxed { return "Weekly exhausted" }
+            if usageWindows.sessionMaxed { return "5-hour limit reached" }
+        }
+        return status == "exhausted" || status == "blocked" ? "Exhausted" : status.capitalized
     }
 }
 

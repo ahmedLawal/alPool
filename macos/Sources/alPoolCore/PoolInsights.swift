@@ -30,6 +30,8 @@ public struct PoolInfo: Decodable, Identifiable, Sendable {
     public let name: String
     public let ok: Bool
     public let lastError: String?
+    public let health: PoolLinkHealth?
+    public let routingDiagnostics: RoutingDiagnostics?
     public let callerWindows: [String: PersonWindows]?
     /// The linked pool's accounts as of its last status poll.
     public let accounts: [PoolAccountLoad]?
@@ -77,11 +79,12 @@ public extension AccountStatus {
         return nil
     }
 
-    // Plan price divided by a weekly tank, matching upstream's comparison metric.
-    // This is a capacity estimate, not an invoice or an API billing rate.
-    var pricePerMillionWeeklyTokens: Double? {
+    // Convert weekly capacity to the average billing month before dividing.
+    var pricePerMillionTokens: Double? {
         guard let price = monthlyPriceUSD, price > 0, price.isFinite,
               let tank = weeklyTokenEstimate, tank > 0, tank.isFinite else { return nil }
-        return price / (tank / 1_000_000)
+        let monthlyMillions = (tank / 1_000_000) * (30.44 / 7)
+        let estimate = price / monthlyMillions
+        return estimate.isFinite && estimate > 0 ? estimate : nil
     }
 }

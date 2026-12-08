@@ -26,6 +26,25 @@ private enum AppSection: String, CaseIterable, Identifiable {
     }
 }
 
+private struct SidebarSectionLabelStyle: LabelStyle {
+    let selected: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 8) {
+            Group {
+                if selected {
+                    configuration.icon
+                } else {
+                    configuration.icon.foregroundStyle(.tint)
+                }
+            }
+            .frame(width: 28)
+
+            configuration.title
+        }
+    }
+}
+
 struct ContentView: View {
     @EnvironmentObject private var model: AppModel
     @State private var selection: AppSection? = .overview
@@ -34,7 +53,9 @@ struct ContentView: View {
     var body: some View {
         NavigationSplitView {
             List(AppSection.allCases, selection: $selection) { section in
-                Label(section.rawValue, systemImage: section.symbol).tag(section)
+                Label(section.rawValue, systemImage: section.symbol)
+                    .labelStyle(SidebarSectionLabelStyle(selected: selection == section))
+                    .tag(section)
             }
             .navigationTitle("alPool")
         } detail: {
@@ -268,13 +289,18 @@ private struct OverviewView: View {
         let outcomes = snapshot.clientOutcomes?.last1h
 
         ScrollView {
+            if let pools = snapshot.pools, !pools.isEmpty {
+                TeamPoolHealthView(pools: pools)
+                    .padding([.horizontal, .top])
+            }
+
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 16)], spacing: 16) {
                 MetricCard(title: "Active accounts", value: "\(overview.active) of \(overview.total)", symbol: "person.2",
                            detail: availabilityDetail(overview))
                 MetricCard(title: "Left this week", value: overview.weekLeft.measured > 0 ? "≈ \(approxTokens(overview.weekLeft.tokens)) tokens" : "—",
                            symbol: "fuelpump", detail: weekLeftDetail(overview.weekLeft, active: overview.active))
                 MetricCard(title: "Back within 24 hours", value: plural(comeback.within24h.count, "account"), symbol: "arrow.counterclockwise",
-                           detail: backDetail(comeback, nextBack))
+                           detail: backDetail(comeback, nextBack, now: now))
 
                 MetricCard(title: "In flight", value: plural(inFlight.yours, "request"), symbol: "waveform.path.ecg",
                            detail: inFlight.team.map { "Yours now · \($0) across the team" } ?? "Yours now · team figure unavailable")
@@ -301,6 +327,9 @@ private struct OverviewView: View {
                            detail: "")
             }
             .padding()
+
+            OverviewRoutingView(snapshot: snapshot, now: now)
+                .padding([.horizontal, .bottom])
 
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 16) {
@@ -332,7 +361,7 @@ private struct OverviewView: View {
                         .foregroundStyle(.secondary)
                 }
                 if showComingBack {
-                    ComingBackPanel(accounts: enabledAccounts)
+                    ComingBackPanel(accounts: enabledAccounts, now: now)
                 }
             }
             .padding([.horizontal, .bottom])
@@ -351,6 +380,11 @@ private struct OverviewView: View {
         if overview.runningLow > 0 {
             parts.append(overview.runningLow == 1 ? "1 active one nearly out for the week" : "\(overview.runningLow) active ones nearly out for the week")
         }
+        if overview.total == 0 {
+            return snapshot.pools?.contains(where: { !$0.ok }) == true
+                ? "No accounts available · team link needs attention"
+                : "No accounts available"
+        }
         return parts.isEmpty ? "Every account can take traffic" : parts.joined(separator: " · ")
     }
 
@@ -361,8 +395,10 @@ private struct OverviewView: View {
         return text
     }
 
-    private func backDetail(_ summary: ComebackSummary, _ nextBack: Date?) -> String {
-        let next = nextBack.map { comebackBackIn($0) == "Due now" ? "one due now" : "next in \(comebackBackIn($0))" }
+    private func backDetail(_ summary: ComebackSummary, _ nextBack: Date?, now: Date) -> String {
+        let next = nextBack.map { date in
+            date <= now ? "one due now" : "next in \(comebackBackIn(date, now: now))"
+        }
         guard summary.within24h.count > 0 else {
             return next.map { "None in the next day · \($0)" } ?? "No accounts waiting on a reset"
         }
@@ -440,19 +476,23 @@ private func perRequestTokens(_ value: Double) -> String {
     return String(format: "%.0f", value)
 }
 
-/// Same truncating style as the reset times on the account cards.
-private func comebackBackIn(_ date: Date?) -> String {
+private func comebackBackIn(_ date: Date?, now: Date) -> String {
     guard let date else { return "Unknown" }
-    if date <= Date() { return "Due now" }
-    let remaining = date.timeIntervalSinceNow
-    if remaining < 60 { return "Under 1m" }
-    if remaining < 3_600 { return "\(Int(remaining / 60))m" }
-    if remaining < 86_400 { return "\(Int(remaining / 3_600))h" }
-    return "\(Int(remaining / 86_400))d"
+    let remaining = date.timeIntervalSince(now)
+    if remaining <= 0 { return "Due now" }
+    guard let minutes = Int(exactly: (remaining / 60).rounded()) else { return "Unknown" }
+    if minutes == 0 { return "Under 1m" }
+    let days = minutes / 1_440
+    let hours = (minutes / 60) % 24
+    let minuteLabel = "\(minutes % 60)m"
+    if days > 0 { return "\(days)d \(hours)h \(minuteLabel)" }
+    if hours > 0 { return "\(hours)h \(minuteLabel)" }
+    return minuteLabel
 }
 
 private struct ComingBackPanel: View {
     let accounts: [AccountStatus]
+    let now: Date
 
     private struct Comeback: Identifiable {
         let account: AccountStatus
@@ -502,7 +542,9 @@ private struct ComingBackPanel: View {
                     // ForEach each become a one-cell row and the columns collapse.
                     ForEach(rows) { row in
                         GridRow {
-                            Text(backIn(row.outlook.returnsAt)).monospacedDigit()
+                            Text(comebackBackIn(row.outlook.returnsAt, now: now))
+                                .monospacedDigit()
+                                .fixedSize(horizontal: true, vertical: false)
                             Text(row.account.name)
                             ComebackStateBadge(state: row.outlook.state)
                             Text(whatYouGet(row.outlook))
@@ -536,7 +578,7 @@ private struct ComingBackPanel: View {
     }
 
     private func summary(_ outlooks: [ComebackOutlook]) -> String {
-        let summary = ComebackSummary(outlooks, now: Date())
+        let summary = ComebackSummary(outlooks, now: now)
         var parts = [
             part("Next 6 hours", summary.within6h),
             part("Next 24 hours", summary.within24h),
@@ -553,11 +595,6 @@ private struct ComingBackPanel: View {
         if bucket.tokens > 0 { text += ", ≈ \(approxTokens(bucket.tokens)) tokens" }
         if bucket.unmeasured > 0 { text += " (\(bucket.unmeasured) size not measured yet)" }
         return text
-    }
-
-    /// Same truncating style as the reset times on the account cards.
-    private func backIn(_ date: Date?) -> String {
-        comebackBackIn(date)
     }
 
     private func whatYouGet(_ outlook: ComebackOutlook) -> String {
@@ -748,122 +785,151 @@ private enum CapacityWindow: String {
 private struct CapacityView: View {
     let snapshot: ControlSnapshot
     @AppStorage("capacityWindow") private var windowValue = CapacityWindow.weekly.rawValue
+    @State private var sortOrder = [KeyPathComparator(\CapacityRow.name)]
 
-    private var window: CapacityWindow {
-        CapacityWindow(rawValue: windowValue) ?? .weekly
-    }
-
-    private var enabledAccounts: [AccountStatus] {
-        snapshot.accounts.filter(\.enabled).filter { $0.poolBenchedBy == nil }
+    private var rows: [CapacityRow] {
+        let window = CapacityWindow(rawValue: windowValue) ?? .weekly
+        return snapshot.routedAccounts
+            .map { CapacityRow(account: $0, window: window) }
+            .sorted(using: sortOrder)
     }
 
     var body: some View {
-        List {
-            Section {
-                Picker("Capacity window", selection: $windowValue) {
-                    Text("5 hour").tag(CapacityWindow.session.rawValue)
-                    Text("Weekly").tag(CapacityWindow.weekly.rawValue)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
+        VStack(spacing: 0) {
+            Picker("Capacity window", selection: $windowValue) {
+                Text("5 hour").tag(CapacityWindow.session.rawValue)
+                Text("Weekly").tag(CapacityWindow.weekly.rawValue)
             }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(maxWidth: 240)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal)
+            .padding(.vertical, 10)
 
-            Section("Enabled accounts") {
-                ForEach(enabledAccounts) { account in
-                    CapacityAccountRow(account: account, window: window)
-                }
-            }
+            Divider()
+            accountTable
+            Divider()
 
-            Section {
-                Text("The $/1M metric compares monthly plan price against estimated weekly capacity. It is not a provider billing rate. Capacity is estimated in tokens from observed usage: tokens delivered divided by how full the provider reported the window. Completed windows become measured samples; low-confidence readings are withheld.")
-                    .foregroundStyle(.secondary)
-            }
+            Text("Capacity is shown in tokens. ≥ indicates a lower bound and ~ indicates a derived estimate. Est. $/1M uses estimated monthly capacity (weekly capacity × 30.44 ÷ 7).")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal)
+                .padding(.vertical, 8)
         }
         .navigationTitle("Capacity")
     }
+
+    private var accountTable: some View {
+        let rows = rows
+        return Table(rows, sortOrder: $sortOrder) {
+            TableColumn("Account", value: \.name) { row in
+                Label(row.name, systemImage: row.account.remote == true ? "cloud" : "desktopcomputer")
+                    .lineLimit(1)
+                    .help("\(row.name) · \(row.account.locationLabel)")
+            }
+            .width(min: 145, ideal: 225)
+
+            TableColumn("Provider", value: \.provider)
+                .width(min: 66, ideal: 100)
+
+            TableColumn("Current", value: \.currentSort) { row in
+                metric(row.currentLabel)
+                    .help(row.currentHelp)
+            }
+            .width(min: 60, ideal: 105)
+
+            TableColumn("Latest measured", value: \.latestSort) { row in
+                metric(tokenCountLabel(row.info?.latest))
+            }
+            .width(min: 99, ideal: 125)
+
+            TableColumn("Measured average", value: \.averageSort) { row in
+                metric(tokenCountLabel(row.info?.average))
+            }
+            .width(min: 105, ideal: 135)
+
+            TableColumn("Samples", value: \.samplesSort) { row in
+                metric(row.info?.samples.formatted() ?? "—")
+            }
+            .width(min: 54, ideal: 70)
+
+            TableColumn("Used", value: \.usageSort) { row in
+                metric(row.usage?.formatted(.percent.precision(.fractionLength(0))) ?? "—")
+            }
+            .width(min: 44, ideal: 62)
+
+            TableColumn("Plan / month", value: \.monthlyPriceSort) { row in
+                metric(priceLabel(row.account.monthlyPriceUSD))
+            }
+            .width(min: 78, ideal: 100)
+
+            TableColumn("Est. $/1M", value: \.pricePerMillionSort) { row in
+                metric(row.account.pricePerMillionTokens.map { estimate in
+                    estimate >= 0.1 ? priceLabel(estimate) : "$" + estimate.formatted(.number.precision(.significantDigits(2)))
+                } ?? "—")
+            }
+            .width(min: 68, ideal: 95)
+        }
+        .tableStyle(.inset(alternatesRowBackgrounds: true))
+        .overlay {
+            if rows.isEmpty {
+                ContentUnavailableView("No accounts available", systemImage: "fuelpump")
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+
+    private func metric(_ label: String) -> some View {
+        Text(label)
+            .monospacedDigit()
+            .frame(maxWidth: .infinity, alignment: .trailing)
+    }
+
+    private func priceLabel(_ value: Double?) -> String {
+        value.map { String(format: "$%.2f", $0) } ?? "—"
+    }
 }
 
-private struct CapacityAccountRow: View {
+private struct CapacityRow: Identifiable {
     let account: AccountStatus
     let window: CapacityWindow
 
-    private var info: CapacityWindowInfo? {
+    var id: String { account.id }
+    var name: String { account.name }
+    var provider: String { account.providerLabel }
+    var info: CapacityWindowInfo? {
         switch window {
         case .session: account.capacity?.session
         case .weekly: account.capacity?.weekly
         }
     }
+    var usage: Double? { info?.derived == true ? nil : info?.usage }
+    var currentSort: Double { info?.current ?? -1 }
+    var latestSort: Double { info?.latest ?? -1 }
+    var averageSort: Double { info?.average ?? -1 }
+    var samplesSort: Int { info?.samples ?? -1 }
+    var usageSort: Double { usage ?? -1 }
+    var monthlyPriceSort: Double { account.monthlyPriceUSD ?? -1 }
+    var pricePerMillionSort: Double { account.pricePerMillionTokens ?? -1 }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(account.name).font(.headline)
-                Text("· \(account.providerLabel) · \(account.locationLabel)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                if info?.derived == true {
-                    Label("Derived", systemImage: "function")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
+    var currentLabel: String {
+        guard let current = info?.current, current >= 0 else { return "—" }
+        let estimate = info?.derived == true ? "~" : ""
+        let lowerBound = info?.lowerBound == true ? "≥" : ""
+        return "\(estimate)\(lowerBound)\(tokenCountLabel(current))"
+    }
 
-            HStack(spacing: 28) {
-                CapacityMetric(label: "Estimated $/1M", value: account.pricePerMillionWeeklyTokens.map { String(format: "$%.2f", $0) } ?? "—")
-                CapacityMetric(label: "Plan / month", value: account.monthlyPriceUSD.map { String(format: "$%.2f", $0) } ?? "—")
-            }
-            if hasCapacityData {
-                Grid(alignment: .leading, horizontalSpacing: 28, verticalSpacing: 6) {
-                    GridRow {
-                        CapacityMetric(label: info?.derived == true ? "Estimated" : "Current", value: tokenCountLabel(info?.current), lowerBound: info?.current != nil && info?.lowerBound == true)
-                        CapacityMetric(label: "Latest measured", value: tokenCountLabel(info?.latest))
-                        CapacityMetric(label: "Measured average", value: tokenCountLabel(info?.average))
-                        CapacityMetric(label: "Samples", value: "\(info?.samples ?? 0)")
-                    }
-                }
-                if info?.derived == true {
-                    Text("No weekly limit · estimated from measured 5-hour capacity × 33.6")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else if let usage = info?.usage {
-                    Text("Current window \(usage.formatted(.percent.precision(.fractionLength(0)))) full")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            } else {
-                Text(emptyMessage)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
+    var currentHelp: String {
+        if info?.derived == true {
+            return "No weekly limit. Estimated from measured 5-hour capacity × 33.6."
         }
-        .padding(.vertical, 6)
-    }
-
-    private var hasCapacityData: Bool {
-        info?.current != nil || info?.latest != nil || info?.average != nil
-    }
-
-    private var emptyMessage: String {
+        if info?.current != nil { return "Current capacity in tokens" }
         if window == .weekly, account.quota?.weeklyAbsent == true {
             return "Collecting complete 5-hour samples for the weekly estimate"
         }
         return "Collecting usage and completed-window samples"
-    }
-}
-
-private struct CapacityMetric: View {
-    let label: String
-    let value: String
-    var lowerBound = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(label).font(.caption).foregroundStyle(.secondary)
-            Text("\(lowerBound ? "≥" : "")\(value)")
-                .font(.body.weight(.semibold))
-                .monospacedDigit()
-        }
     }
 }
 
@@ -1236,7 +1302,9 @@ private struct AccountCard: View {
                         .font(.caption2).foregroundStyle(.secondary)
                     if let visibleStatus {
                         Text("·").foregroundStyle(.tertiary)
-                        Text(visibleStatus).font(.caption).foregroundStyle(.secondary)
+                        Text(visibleStatus)
+                            .font(.caption)
+                            .foregroundStyle(account.needsLogin ? Color.red : Color.secondary)
                     }
                 }
                 .lineLimit(1)

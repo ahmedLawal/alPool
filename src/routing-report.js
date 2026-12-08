@@ -1,5 +1,6 @@
 // Versioned read model shared by the terminal and /maxpool/status. Each source
 // exports its own ingress and meters. A peer's status is never re-exported.
+import { safeText } from './pool-link.js';
 import { provisioningEvidence } from './routing-capacity-analytics.js';
 
 const HOUR = 3600_000;
@@ -74,6 +75,44 @@ export function buildRoutingReport(am, now) {
     provisioning: provisioningEvidence(demandBetween, now,
       quotas.filter(q => q.window === 'wk').reduce((sum, q) => sum + q.measuredCycles, 0)),
   };
+}
+
+// Small, typed subset of a worker's report for the native Overview.
+// Peer reports can be absent or malformed, so keep unavailable numbers absent.
+export function routingOverview(report) {
+  if (report?.version !== 1) return null;
+  const service = {};
+  const counts = ['requests', 'timelyCompleted', 'queuedRequests', 'capacityDenied',
+    'weeklyDenied', 'sessionDenied', 'concurrencyDenied', 'unclassifiedDenied'];
+  for (const period of Object.keys(PERIODS)) {
+    const row = report.service?.[period];
+    if (!row || typeof row !== 'object') continue;
+    const window = {};
+    for (const k of counts) {
+      if (Number.isSafeInteger(row[k]) && row[k] >= 0) window[k] = row[k];
+    }
+    for (const k of ['waitTargetMs', 'queuedWaitP95Ms']) {
+      if (Number.isFinite(row[k]) && row[k] >= 0) window[k] = row[k];
+    }
+    if (typeof row.completeCoverage === 'boolean') window.completeCoverage = row.completeCoverage;
+    service[period] = window;
+  }
+
+  const validDate = n => Number.isFinite(n) && n > 0 && n <= 8.64e15;
+  const quotaResets = [];
+  for (const quota of Array.isArray(report.quotas) ? report.quotas : []) {
+    if (typeof quota?.name !== 'string' || !['wk', 'ses'].includes(quota.window)) continue;
+    let latest = null;
+    for (const cycle of Array.isArray(quota.cycles) ? quota.cycles : []) {
+      if (!validDate(cycle?.resetAt) || !Number.isFinite(cycle.unusedFraction)
+        || cycle.unusedFraction < 0 || cycle.unusedFraction > 1) continue;
+      if (!latest || latest.resetAt < cycle.resetAt) latest = cycle;
+    }
+    if (latest) quotaResets.push({ name: safeText(quota.name), window: quota.window,
+      resetAt: latest.resetAt, unusedFraction: latest.unusedFraction });
+  }
+  return { asOf: validDate(report.asOf) ? report.asOf : null, recent: sanitizeRecent(report.recent),
+    service, quotaResets };
 }
 
 export function routingSources(am, now) {
