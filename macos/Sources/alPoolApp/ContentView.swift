@@ -941,15 +941,45 @@ private func tokenCountLabel(_ value: Double?) -> String {
 }
 
 private struct AccountsView: View {
+    private enum Location: String, CaseIterable {
+        case all = "All locations"
+        case local = "Local"
+        case cloud = "Cloud"
+
+        func includes(_ account: AccountStatus) -> Bool {
+            switch self {
+            case .all: true
+            case .local: account.remote != true
+            case .cloud: account.remote == true
+            }
+        }
+    }
+
     @EnvironmentObject private var model: AppModel
     let snapshot: ControlSnapshot
+    @State private var searchText = ""
+    @State private var location = Location.all
     @State private var renameTarget: AccountStatus?
     @State private var renameValue = ""
     @State private var deleteTarget: AccountStatus?
     @State private var capTarget: AccountStatus?
 
+    private var searchTerms: [Substring] { searchText.split(whereSeparator: \.isWhitespace) }
+
+    private var filteredAccounts: [AccountStatus] {
+        let terms = searchTerms
+        return snapshot.accounts.filter { account in
+            guard account.remote != true || account.enabled, location.includes(account) else { return false }
+            let fields = [account.name, account.providerLabel, account.provider ?? "", account.displayStatus]
+            return terms.allSatisfy { term in
+                fields.contains { $0.localizedStandardContains(String(term)) }
+            }
+        }
+    }
+
     var body: some View {
-        List(snapshot.accounts.filter { !($0.remote == true && !$0.enabled) }) { account in
+        let accounts = filteredAccounts
+        List(accounts) { account in
             AccountCard(
                 account: account,
                 showsControls: true,
@@ -970,7 +1000,26 @@ private struct AccountsView: View {
             }
         }
         .navigationTitle("Accounts")
+        .searchable(text: $searchText, prompt: "Search name, provider, or status")
+        .overlay {
+            if accounts.isEmpty && (!searchTerms.isEmpty || location != .all) {
+                ContentUnavailableView {
+                    Label("No matching accounts", systemImage: "magnifyingglass")
+                } actions: {
+                    Button("Clear filters") {
+                        searchText = ""
+                        location = .all
+                    }
+                }
+            }
+        }
         .toolbar {
+            Picker("Account location", selection: $location) {
+                ForEach(Location.allCases, id: \.self) { option in
+                    Text(option.rawValue).tag(option)
+                }
+            }
+            .pickerStyle(.menu)
             Button("Sync accounts") { Task { await model.send(.init(type: "sync-accounts")) } }
         }
         .sheet(item: $renameTarget) { account in
