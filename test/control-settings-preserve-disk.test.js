@@ -86,7 +86,11 @@ test('a settings change from a client keeps a fresher token, a new account and a
   // Written by someone else while the pool runs: a renewed grant, a second account, a cap set by hand.
   const fresher = { ...claude, accessToken: 'fresh-access', refreshToken: 'fresh-grant' };
   const added = { ...claude, name: 'a2', accountUuid: 'u2' };
-  await replaceDisk(disk => { disk.accounts = [{ ...fresher, capUtilization: 0.25 }, added]; });
+  await replaceDisk(disk => {
+    disk.accounts = [{ ...fresher, capUtilization: 0.25 }, added];
+    disk.routing = { ...disk.routing, perPerson: { enabled: false } };
+    disk.scheduler = { ...disk.scheduler, stickyBusyBudgetMs: 4321 };
+  });
 
   const commands = [
     { type: 'set-routing-mode', payload: { mode: 'prefer-zai' } },
@@ -109,6 +113,8 @@ test('a settings change from a client keeps a fresher token, a new account and a
     assert.deepEqual(disk.accounts[0], expectedFirst,
       `${command.type} reverted the fresher grant or the hand-set cap`);
     assert.deepEqual(disk.accounts[1], added, `${command.type} removed the account added on disk`);
+    assert.equal(disk.routing.perPerson.enabled, false, 'the disk-side per-person switch is preserved');
+    assert.equal(disk.scheduler.stickyBusyBudgetMs, 4321, 'the disk-side scheduler setting is preserved');
   }
   const final = await read();
   assert.equal(final.scheduler?.routingMode, 'prefer-zai', 'the routing change reached disk');

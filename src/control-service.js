@@ -208,16 +208,16 @@ export class ControlService {
 
   async _setRoutingMode(mode) {
     if (!ROUTING_MODES.has(mode)) throw new ControlError(`Invalid routing mode: ${mode}`);
+    await this.persistConfig(null, { scheduler: { routingMode: mode } });
     if (!this.am.setProviderRoutingMode(mode)) throw new ControlError(`Could not set routing mode: ${mode}`);
     this.config.scheduler = { ...(this.config.scheduler || {}), routingMode: mode };
     delete this.config.scheduler.crossProviderFallbackPolicy;
-    await this.persistConfig();
     return this._success(`Routing mode set to ${mode}`);
   }
 
   async _setPreferredAccount(name) {
     if (name == null || name === '') {
-      this.config.routing = { mode: 'automatic', preferredAccount: null };
+      this.config.routing = { ...this.config.routing, mode: 'automatic', preferredAccount: null };
       this.am.setRoutingMode('automatic');
       await this.persistConfig();
       return this._success('Automatic account selection enabled');
@@ -226,7 +226,7 @@ export class ControlService {
     if (account.type === 'provider' || !account.enabled) {
       throw new ControlError(`Claude account "${name}" must be enabled before it can be preferred.`);
     }
-    this.config.routing = { mode: 'preferred', preferredAccount: account.name };
+    this.config.routing = { ...this.config.routing, mode: 'preferred', preferredAccount: account.name };
     if (!this.am.setRoutingMode('preferred', account.name)) {
       throw new ControlError(`Could not prefer account "${name}".`);
     }
@@ -237,6 +237,7 @@ export class ControlService {
   async _setProviderFallback(provider, policy) {
     if (!['zai', 'kimi'].includes(provider)) throw new ControlError(`Invalid provider: ${provider}`);
     if (!['never', 'when-exhausted', 'always'].includes(policy)) throw new ControlError(`Invalid provider fallback policy: ${policy}`);
+    await this.persistConfig(null, { providers: { [provider]: { claudeFallback: policy } } });
     if (!this.am.setClaudeFallbackForProvider?.(provider, policy)) {
       throw new ControlError(`Could not set ${provider} fallback policy.`);
     }
@@ -246,7 +247,6 @@ export class ControlService {
       ...(this.config.scheduler.providers[provider] || {}),
       claudeFallback: policy,
     };
-    await this.persistConfig();
     return this._success(`${provider === 'zai' ? 'GLM' : 'Kimi'} fallback set to ${policy}`);
   }
 
@@ -266,7 +266,7 @@ export class ControlService {
       throw new ControlError(`Account "${name}" is not backed by configuration.`);
     }
     if (!enabled && this.config.routing?.preferredAccount === account.name) {
-      this.config.routing = { mode: 'automatic', preferredAccount: null };
+      this.config.routing = { ...this.config.routing, mode: 'automatic', preferredAccount: null };
     }
     this.am.setAccountEnabled(index, enabled);
     try {
@@ -347,7 +347,7 @@ export class ControlService {
     const [removed] = this.config[location.array].splice(location.index, 1);
     let removedOnDisk = false;
     if (this.config.routing?.preferredAccount === account.name) {
-      this.config.routing = { mode: 'automatic', preferredAccount: null };
+      this.config.routing = { ...this.config.routing, mode: 'automatic', preferredAccount: null };
     }
     try {
       await this.persistConfig(this._accountChange(location, { ...removed }, null));
@@ -368,10 +368,9 @@ export class ControlService {
 
   async _setAutomaticUpdates(enabled) {
     if (typeof enabled !== 'boolean') throw new ControlError('enabled must be a boolean.');
-    this.config.updateCheck = true;
-    this.config.autoUpdate = enabled;
-    this.config.autoApply = enabled;
-    await this.persistConfig();
+    const top = { updateCheck: true, autoUpdate: enabled, autoApply: enabled };
+    await this.persistConfig(null, { top });
+    Object.assign(this.config, top);
     return this._success(`Automatic updates ${enabled ? 'enabled' : 'disabled'}`);
   }
 

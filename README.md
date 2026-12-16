@@ -289,6 +289,10 @@ Routing modes:
 
 Routing changes do not move requests already in flight.
 
+**Per-person routing** (team pools with `proxy.clients`). Each account belongs to at most one teammate per provider family, learned from use. A new chat goes to the person's own account when it has room, otherwise to an unassigned account (which becomes theirs), otherwise to a teammate's account at once — never a wait. A chat that had to use a teammate's account stays there and moves back once, at its next turn after the person's own account has room. Running chats are never moved for this. `e` on the routing screen (`m`) turns it off and on for that pool; off is the routing from before this setting existed. On a Mac linked to a team pool, `e` changes only the Mac's own switch: the team pool keeps its own, which the Mac shows on the routing screen (`Team pool <name>: on`). The team pool's switch is set on the machine that serves it, with `maxpool per-person on` or `maxpool per-person off` (no restart; the running pool applies it at its next config read, and the command waits for that). `maxpool per-person` shows the saved and running state. Each served request is logged as `[Maxpool] served person=<name> account=<account> …`; a name with spaces, `=`, quotes or control characters is printed as a JSON string, so every field reads back exactly. `maxpool status` shows the switch, the last 7 days' borrowed turns, each account's assignment and who it served lately. An `assignedTo` must be a `proxy.clients` name exactly (`Alice` is not `alice`): one that names no client is reported in the log and in `maxpool status` as "owner not found", and an exclusive account with such an owner serves nobody until the name is corrected.
+
+On a wide enough terminal the accounts table adds **Assigned to** (the person the account belongs to, with `only` when routing keeps everyone else off it), **Used by** (the people it served in the last 10 minutes, with `(borrowed)` after anyone who is not the assigned person), **Next renewal** and **Next charge**, read from the private subscription details above: a live z.ai probe for GLM, the registry file for Claude and ChatGPT. The columns take their room from the quota bars, which shrink to their narrowest before a column is dropped (Next charge goes first, Assigned to last); with a session reading Assigned to shows from about 118 columns and all four from about 187, and an 80-column terminal is unchanged. A `needs login` note after the bars keeps its room. A renewal date that has already passed reads `stale`, and a charge shows only beside a known renewal date. Anything unknown is `–`, never a default price. On a Mac, cloud rows show the cloud's assignment (`–` from an older cloud). Narrower terminals are unchanged, and the header reads `Per-person routing off` while the switch is off.
+
 ### Run Claude Code through the proxy
 
 ```bash
@@ -472,6 +476,7 @@ Idle Claude Code sessions are not tied to the server process. If the server is r
 alpool accounts          # List accounts with subscription tier and token status
 alpool accounts -v       # Also show token expiry times
 alpool status            # Show live proxy status (requires running server)
+alpool per-person [on|off]  # Show or set per-person routing for this machine's pool
 alpool remove <name>     # Remove an account
 alpool rename <name|#> <new>  # Rename an account (by name or list number)
 alpool api <path>        # Call an API endpoint with account credentials
@@ -644,6 +649,14 @@ TEAMCLAUDE_CONFIG=./my-config.json alpool server
 | `queue.pollMs` | How often queued requests check for a recovered account/provider |
 | `queue.heartbeatMs` | SSE heartbeat interval for queued streaming requests; defaults to 10s so Claude Code keeps the queued connection alive |
 | `shutdown.drainTimeoutMs` | Maximum time quit/Ctrl-C waits for active requests before exiting |
+| `routing.perPerson.enabled` | Per-person routing on a team pool (one with `proxy.clients`): each teammate's new chats go to that person's own accounts while they have room. Defaults to `true`; `false` is the routing from before this setting existed. Toggle with `e` on the routing screen, or `maxpool per-person on\|off` on the serving machine |
+| `routing.perPerson.retentionDays` | Days an account stays a person's after their last use; defaults to `7` |
+| `routing.perPerson.resizeHours` | How often each person's share of accounts is re-sized from the last 7 days' use; defaults to `24` |
+| `routing.perPerson.room.inFlight` / `room.reserveInFlight` | An own account "has room" below this many requests in flight; defaults to `6`, and `4` on an account in its weekly reserve |
+| `routing.perPerson.returnHome` | A chat that had to use another person's account moves back once its own account has room; defaults to `true` |
+| `routing.perPerson.families` | Which provider families are routed per person: any of `anthropic`, `codex`, `zai`; defaults to all three |
+| `accounts[].assignedTo` | Give this account to a teammate by hand (a `proxy.clients` name, matched exactly); overrides what was learned. A name that is not a client is reported as "owner not found". Also on `providers[]` entries |
+| `accounts[].exclusive` | With `assignedTo`: nobody else is ever served on this account, even when that leaves their request to wait or fail |
 
 Weekly Claude quota is treated as long-horizon budget, not the same as the 5-hour session cap:
 
@@ -748,6 +761,23 @@ non-retryable 403 before forwarding. Internal upstream retries, token counts
 and account quota are separate. Terminals using a direct provider route bypass
 this local control.
 If an armed cap’s run directory goes missing, that terminal receives 403 until you disarm its cap.
+
+## Contributing and secret scanning
+
+Pull requests are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). Report a
+security problem privately: see [SECURITY.md](SECURITY.md).
+
+This repository is public, so a key committed here is a leaked key. Every commit
+and push is scanned for secrets with [gitleaks](https://github.com/gitleaks/gitleaks),
+using gitleaks' own rules plus rules for z.ai (GLM) and Kimi/Moonshot keys
+(`.gitleaks.toml`):
+
+- **Before you commit and push:** run `git config core.hooksPath .githooks` once
+  in your clone and install gitleaks (`brew install gitleaks`). The hooks then
+  refuse a commit or push that contains a key, and refuse it too when gitleaks
+  is missing.
+- **On GitHub:** the Secret scan workflow scans the whole history on every pull
+  request and push to `main`.
 
 ## License
 
