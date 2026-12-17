@@ -16,6 +16,25 @@
 
 ---
 
+## 2026-12-16 — GLM five-hour reset checks
+
+A five-hour refusal used to wait for the next sweep. A dated 1308 now triggers a
+fresh check without delaying failover. Only a matching full session can use its
+own card in that check. Sweeps and reactive checks serialize per account, and the
+reset deadline identifies a window already redeemed while usage updates lag.
+
+On plans without a weekly limit, the scheduled check applies the shared last-resort
+rule to the five-hour window when its free refill comes after the card expires.
+Plans with weekly limits keep their existing expiry policy.
+
+## 2026-12-16 — distinguish a known end date from missing billing data
+
+The accounts table used the same dashes for a stopped plan and an unknown one.
+Keep `endsOn` separate from `nextRenewal` in local display data. Show the latest
+paid-through day and `No charge` only when every plan has a known end and no
+renewal. A dated renewal still wins. The z.ai probe needs an explicit auto-renew
+flag to interpret its date. Activity analytics shows each plan separately.
+
 ## 2026-12-12 — secret scan knows z.ai and Kimi keys, and runs before commit and push
 
 Context: a real z.ai key sat in a public test fixture from 2026-08-10 (7b40cde) to
@@ -236,6 +255,10 @@ Native Codex link support needs updated workers at both ends and the matching Ma
 ---
 
 ## Decisions
+
+### 2026-12-16 · #13 — Separate Wi-Fi loss from tunnel failures
+
+A VPN can change the internet route without disconnecting Wi-Fi. Count failed probes only on a stable path, identify tethering from the physical router, and recheck before automatic joins. Match saved names against the full scan first: directed scans can return nothing even for a visible saved network. Keep preferences and network names local.
 
 ### 2026-12-12 · #12 — Keep Maxbar running after the notification permission reply
 

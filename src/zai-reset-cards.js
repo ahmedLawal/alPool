@@ -93,7 +93,10 @@ export async function listResetCards(token, { signal, fetchImpl = fetch } = {}) 
     if (availableRaw > 0 && fiveHour.length + weekly.length === 0) {
       return { error: `drift: ${availableRaw} raw entr${availableRaw === 1 ? 'y' : 'ies'}, 0 kept` };
     }
-    return { fiveHour, weekly, source: 'zai' };
+    // Either type of manual reset can invalidate a pending session measurement.
+    const lastResetAt = Math.max(parseCardExpiry(data.data.lastFiveHourResetTime) || 0,
+      parseCardExpiry(data.data.lastWeekResetTime) || 0);
+    return { fiveHour, weekly, source: 'zai', ...(lastResetAt ? { lastResetAt } : {}) };
   } catch (err) {
     return { error: err.message || String(err) };
   }
@@ -101,8 +104,8 @@ export async function listResetCards(token, { signal, fetchImpl = fetch } = {}) 
 
 /** Deterministic requestId for a card: retries of the SAME redeem are idempotent
  *  server-side, so a network blip mid-redeem can never double-spend. The account
- *  key scopes it too — recordIds collide across z.ai accounts (card 9 on max+1 AND
- *  glm4, 2026-10-23); z.ai idempotency measured per-account, but scoping keeps the
+ *  key scopes it too — recordIds collide across z.ai accounts (card 9 on two
+ *  accounts, 2026-10-23); z.ai idempotency measured per-account, but scoping keeps the
  *  two accounts' keys distinct even if that assumption ever changes (red-team).
  *  accountKey never changes semantics for a given account, so retries stay stable. */
 function requestIdFor(recordId, accountKey = '') {

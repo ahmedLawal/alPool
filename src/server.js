@@ -2693,7 +2693,9 @@ async function forwardRequest(
         return;
       }
 
+      const resetAtMs = fiveHourRefusalAt(account, errorBody);
       accountManager.markRateLimited(account.index, retryAfter, {
+        zaiSessionDeadline: resetAtMs,
         status: 429,
         recordFailure: false,
         fingerprint: rateLimit.scope === 'unknown' ? rateLimit.fingerprint : null,
@@ -2718,7 +2720,10 @@ async function forwardRequest(
       if (!account.remote) {
         const refusal = weeklyRefusalOf(account, rateLimitHeaders, errorBody, rateLimit, nativeLimit);
         try {
-          if (refusal && accountManager.onWeeklyRefusal) {
+          if (resetAtMs && accountManager.providerReactiveReset) {
+            Promise.resolve().then(() => accountManager.providerReactiveReset(account, resetAtMs, '5h'))
+              .catch(() => { /* best-effort; the sweep retries */ });
+          } else if (refusal && accountManager.onWeeklyRefusal) {
             Promise.resolve(accountManager.onWeeklyRefusal(account, refusal))
               .catch(() => { /* best-effort; the sweep retries */ });
           } else if (rateLimit.modelScope && account.type === 'oauth' && account.provider !== 'codex' && accountManager.tryReactiveClaim) {
@@ -3045,7 +3050,7 @@ async function forwardRequest(
       // account's/provider's thinking, the Claude account itself is healthy, and the
       // strip-and-retry below recovers the request. Charging it a failure cooled healthy
       // accounts and filled the screen with red counts (2026-10-31: 26 such 400s across
-      // 14 sessions, every one recovered, while kira + max@gomokka.com showed 39/40 failed).
+      // 14 sessions, every one recovered, while two accounts showed 39/40 failed).
       const neutral = Boolean(effortMode) || errorType === 'invalid_thinking_signature';
       accountManager.releaseAccount(lease, neutral
         ? { status: upstreamRes.status, error: errorType, neutral: true }
@@ -3070,7 +3075,7 @@ async function forwardRequest(
         // transcript keeps its provider-authored thinking blocks, so the very next turn
         // that routes back to Claude 400s on the SAME block. Measured 2026-08-09: the
         // same coordinate (messages.5.content.23) failed 4 times in 2 minutes, each one
-        // "reverting to issuer glm max@gomokka.com" and never repairing anything.
+        // reverting to the issuer and never repairing anything.
         // The correct repair for a provider-authored block is the strip below.
         const issuer = lease.migratedFromName
           ? accountManager.accounts?.find(a => a.name === lease.migratedFromName)
@@ -3133,8 +3138,8 @@ async function forwardRequest(
       // THE REPAIR'S OWN REJECTION (2026-09-25): some accounts' validators 400 the
       // output_config FIELD ITSELF ("Extra inputs are not permitted") even though the
       // ordering rule's own error text names it as the accepted form — a gradual
-      // rollout on Anthropic's side (max@dubner.io and mk@gomokka rejected it same-day
-      // while max@gomokka.com accepted the identical repaired body). When that happens,
+      // rollout on Anthropic's side (two accounts rejected it the same day
+      // while a third accepted the identical repaired body). When that happens,
       // fall back to position-preserving re-anchoring instead of surfacing the 400.
       const isDirectiveFormRejection = account.type !== 'provider'
         && upstreamRes.status === 400
@@ -4235,6 +4240,21 @@ function zaiResetStamp(message) {
   return resetMatch?.[1];
 }
 
+function zaiResetAtMs(message) {
+  const stamp = typeof message === 'string' && zaiResetStamp(message)?.trim();
+  if (!stamp || !/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?$/i.test(stamp)) return null;
+  const zoned = /Z$|[+-]\d{2}:?\d{2}$/i.test(stamp);
+  return Date.parse(stamp.replace(' ', 'T') + (zoned ? '' : '+08:00'));
+}
+
+function fiveHourRefusalAt(account, body) {
+  if (account.type !== 'provider' || account.provider !== 'zai') return null;
+  const parsed = parseJsonError(body);
+  if (String(parsed?.code) !== '1308') return null;
+  const at = zaiResetAtMs(parsed.message);
+  return at > Date.now() ? at : null;
+}
+
 function parseProviderRetryAfter(body, provider) {
   const parsed = parseJsonError(body);
   const code = parsed?.code;
@@ -4332,8 +4352,7 @@ function weeklyRefusalOf(account, headers, errorBody, rateLimit, nativeLimit) {
     if (!weekly) return null;
     if (monthly) {
       const q = account.quota || {};
-      const stamp = zaiResetStamp(parsed.message);
-      const at = stamp && Date.parse(/[zZ]$|[+-]\d{2}:?\d{2}$/.test(stamp) ? stamp : stamp.replace(' ', 'T') + '+08:00');
+      const at = zaiResetAtMs(parsed.message);
       const now = Date.now();
       if (!(at > now && q.providerWk >= RATE_LIMIT_EXHAUSTION_FLOOR && q.providerWkReset > now
         && now - q.lastProbeOkAt <= CLAIM_FRESH_MS && Math.abs(at - q.providerWkReset) <= 1000)) return null;

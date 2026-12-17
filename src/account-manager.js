@@ -17,7 +17,7 @@ import { CapacityLedger, TANK_MIN_UTIL, mergeCycles, tankStatsFromCycles } from 
 import { appliesTo, clearsGeneralWeekly, forgetClaimOrg } from './claude-reset-grants.js';
 import {
   POLICY, CLAUDE_WALL_WEEKLY, probeSentAt, wallClaimHeld, HOLD_POOL_HAS_ROOM, codexAutoResetOn,
-  steerForExpiringReset, weeklyUsedWithRefusal, resetOutcomeLabel, retryAfterFailedReset, RESET_OUTCOME, noteResetOutcome,
+  sameZaiWindow, steerForExpiringReset, weeklyUsedWithRefusal, resetOutcomeLabel, retryAfterFailedReset, RESET_OUTCOME, noteResetOutcome,
 } from './reset-policy.js';
 import {
   LISTING_FRESH_MS, LIFT_GRACE_MS, CLAIM_STALE_LISTING_MAX_MS, CLAIM_BACKOFF_STEPS_MS,
@@ -334,8 +334,8 @@ const DEFAULT_SCHEDULER = {
   // Allow a signed-thinking session to rebalance onto a DIFFERENT Claude account
   // (never a provider — GLM/Kimi can't validate an Anthropic signature). Anthropic
   // thinking-block signatures are content/model integrity, NOT account-bound —
-  // verified empirically 2026-07-02 (a `partnerships`-signed block replayed under
-  // `personal` returned 200). ON by default: a heavy thinking session can now spread
+  // verified empirically 2026-07-02 (a block signed on one account and replayed under
+  // another returned 200). ON by default: a heavy thinking session can now spread
   // its later load onto fresh accounts instead of stranding one. The revert-to-issuer
   // fail-safe (server.js, on `invalid_thinking_signature` for a migrated request)
   // makes this safe even if Anthropic ever account-binds signatures — a rejected
@@ -441,6 +441,7 @@ const PERSISTED_QUOTA_FIELDS = [
   // flag and the fast-refill discount (plus the TUI "Wk none" rendering) silently
   // drops until the next probe sweep re-learns it. The probe still rewrites it on
   // every successful sweep, so a plan change heals on the same cadence.
+  'zaiSessionRedeemedUntil', 'zaiWeekRedeemedUntil',
   'weeklyAbsent', 'capSpanSes', 'capSpanWk', 'providerSes', 'providerSesReset', 'providerWk', 'providerWkReset',
   'providerQuotaSource', 'lastProbeOkAt', 'probeRetryAt', 'noPlan', 'codexModels', 'codexCatalogEtag', 'codexCatalogVersion',
   'codexCatalogCheckedAt', 'codexResetCredits', 'codexLimitByModel', 'codexScopedFiveHour', 'codexSharedFiveHourVerified', 'codexFiveHourAbsent', 'codexWeeklyReadingAt',
@@ -2961,7 +2962,7 @@ export class AccountManager {
 
   /** A FULL lift (a held reset that refills the whole week) makes the weekly window
    *  not scarce: the pool picks the cheapest account, so pricing a lifted 0.97 on
-   *  its weekly usage made it worst-of-pool and starved it (reports, live
+   *  its weekly usage made it worst-of-pool and starved it (observed live
    *  2026-11-12). Weekly pace/utilization/pressure ignore it; the 5h window and the
    *  load terms still apply. A give-back lift refills only what the model used, so
    *  it keeps weekly pricing. */
@@ -6171,7 +6172,7 @@ export class AccountManager {
     // authority, and it keeps saying "allowed"/"allowed_warning" at 100% used. This mirrors
     // _isAccountWideRejected above, which already treats an explicit 'rejected' as decisive
     // for the negative case — the positive case was simply missing.
-    // Measured 2026-08-06: max@gomokka.com sat benched at unified7d=1.00 with
+    // Measured 2026-08-06: one account sat benched at unified7d=1.00 with
     // unifiedStatus='allowed_warning' and returned 200 to a live request. Capacity the user
     // was waiting on, withheld because a threshold outranked the upstream's own answer.
     // 'exhausted' is the only state that removes an account from routing, so the override
@@ -6410,7 +6411,7 @@ export class AccountManager {
     q.consecutiveProbeFailures = (q.consecutiveProbeFailures || 0) + 1;
     const n = q.consecutiveProbeFailures;
     // ORG-403 LATCH REQUIRES ITS OWN STRIKES (2026-10-08, false "no sub" on
-    // max@gomokka.com). `n` mixes EVERY probe failure — network timeouts first among
+    // a live account). `n` mixes EVERY probe failure — network timeouts first among
     // them — so after a flapping-network morning one genuine org-403 can arrive with
     // n already >= 3 and bench a LIVE subscription (measured: latch fired at "x6"
     // with exactly one org-403 in the whole week's log; 104 successful requests the
@@ -6425,7 +6426,7 @@ export class AccountManager {
     const orgN = q.consecutiveOrgGone;
     // A SUSTAINED ORG-403 is the subscription being gone (canceled Max plan lapsing
     // server-side — measured 2026-09-18/20: "OAuth authentication is currently not
-    // allowed for this organization" on 2solarmax@ and privacy@, both canceled Sep 16).
+    // allowed for this organization" on two canceled accounts).
     // The quota endpoint refuses before any quota question is answered, so probing is
     // pure waste. Latch subscriptionGone (3 strikes, like the 401 rule): the prober
     // skips the account, the TUI says why, and routing treats it as unavailable. A
@@ -6628,14 +6629,16 @@ export class AccountManager {
     q.providerQuotaSource = usage.source || 'zai';
     q.noPlan = false; // a real reading means the plan exists (renewed / re-bought)
     if (usage.ses) {
-      if (usage.ses.utilization != null) q.providerSes = clamp01(usage.ses.utilization);
+      if (sameZaiWindow(q.zaiSessionRedeemedUntil, usage.ses.resetAt)) q.providerSes = null;
+      else if (usage.ses.utilization != null) q.providerSes = clamp01(usage.ses.utilization);
       if (usage.ses.resetAt != null) {
         q.providerSesReset = usage.ses.resetAt;
         this._noteCapWindowSpan(account, 'ses', usage.ses.resetAt);
       }
     }
     if (usage.wk) {
-      if (usage.wk.utilization != null) q.providerWk = clamp01(usage.wk.utilization);
+      if (sameZaiWindow(q.zaiWeekRedeemedUntil, usage.wk.resetAt)) q.providerWk = null;
+      else if (usage.wk.utilization != null) q.providerWk = clamp01(usage.wk.utilization);
       if (usage.wk.resetAt != null) {
         q.providerWkReset = usage.wk.resetAt;
         this._noteCapWindowSpan(account, 'wk', usage.wk.resetAt);
@@ -7360,13 +7363,18 @@ export class AccountManager {
 
     // Provider "slow down" backoff (2026-10-21): z.ai answers a GLM 429 with a 3-12s
     // hint, and honouring it re-selected the account seconds later — ~200 refusals on
-    // max+1 over 2026-10-16/17, then a z.ai usage-risk notice. Bench a provider 429
+    // one account over 2026-10-16/17, then a z.ai usage-risk notice. Bench a provider 429
     // for at least 60s, doubling per back-to-back 429 up to 15 min; a success resets
     // the streak (releaseAccount). Claude accounts keep the exact retry-after.
     // A parallel 429 landing while the account is already benched is the SAME refusal
     // burst — it keeps the bench and does not escalate (red-team 2026-10-21: up to 50
     // in-flight requests per account turned one burst into the 15-min cap). The streak
     // also forgets after an hour with no refusals.
+    const sessionDeadline = options.zaiSessionDeadline;
+    const zai = account.provider === 'zai';
+    // Parallel responses can arrive after this very window was reset. A stale
+    // refusal must neither bench the reopened account nor replace a newer block.
+    if (zai && sameZaiWindow(sessionDeadline, account.quota?.zaiSessionRedeemedUntil)) return;
     let benchSeconds = retryAfter;
     if (account.type === 'provider' && (options.status || 429) === 429) {
       const now = Date.now();
@@ -7381,8 +7389,16 @@ export class AccountManager {
       account.providerRateLimitAt = now;
     }
 
+    if (zai && !(account.status === 'throttled' && account.rateLimitedUntil > Date.now())) account.zaiBench = null;
     account.status = 'throttled';
     account.rateLimitedUntil = Date.now() + (benchSeconds * 1000);
+    // Same deadline, same block: a successful in-flight reset clears the burst.
+    if (zai && !sameZaiWindow(sessionDeadline, account.zaiBench?.sessionDeadline)) {
+      const previous = account.zaiBench;
+      const otherUntil = Number.isFinite(sessionDeadline) ? previous?.otherUntil
+        : Math.max(previous?.otherUntil || 0, Date.now() + Math.max(retryAfter, PROVIDER_429_MIN_BENCH_SEC) * 1000);
+      account.zaiBench = { sessionDeadline: sessionDeadline ?? previous?.sessionDeadline ?? null, otherUntil };
+    }
     account.lastStatus = options.status || 429;
     account.lastError = 'rate_limited';
     account.lastErrorAt = Date.now();

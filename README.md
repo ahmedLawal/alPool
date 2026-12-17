@@ -224,7 +224,7 @@ The percentage uses total cache-read tokens divided by all measured input tokens
 
 #### Private subscription details
 
-Activity analytics can display the price per billing period, currency, cadence and next renewal for each account. A local z.ai account can supply this information through its existing subscription probe. For another provider, or for an account on a linked pool, the viewer can read an optional **private file on their own machine**. Unknown fields stay blank. A provider’s quota reset date does not establish a subscription renewal date.
+Activity analytics can display the price per billing period, currency, cadence and next renewal or end date for each account. A local z.ai account can supply this information through its existing subscription probe. For another provider, or for an account on a linked pool, the viewer can read an optional **private file on their own machine**. Unknown fields stay blank. A provider’s quota reset date does not establish a subscription renewal date.
 
 Add a `subscriptionRegistries` list under `ui` in your MaxPool config. Use an absolute file path. The optional `pool` is the exact name of a configured link. An entry without `pool` applies to local accounts. For each account, the first matching file supplies its terms.
 
@@ -253,7 +253,7 @@ A registry contains rows scoped by provider and the account name on its credenti
 ]
 ```
 
-Use `monthly`, `quarterly` or `annual`. Specify the price for the whole billing period. Include the currency only when known. For a non-renewing subscription, `"auto_renew": false` suppresses the renewal date. Existing subscription tracker JSON exports with `vendor`, `maxpool_account` and `subscriptions` are also accepted. Export only the records the viewer is entitled to see and ensure the account alias matches the worker that serves it. A personal and a linked account with the same name have separate scopes.
+Use `monthly`, `quarterly` or `annual`. Specify the price for the whole billing period. Include the currency only when known. For a non-renewing subscription, set `"auto_renew": false` and provide `"paid_through": "YYYY-MM-DD"`. The listed `next_renew` date is a fallback for the last paid day, not a scheduled payment. Existing subscription tracker JSON exports with `vendor`, `maxpool_account` and `subscriptions` are also accepted. Export only the records the viewer is entitled to see and ensure the account alias matches the worker that serves it. A personal and a linked account with the same name have separate scopes.
 
 Keep the file outside your repository, owned by your operating-system user and mode `0600` or `0400`. When refreshing a private export, create a temporary file with `umask 077` in the same directory, complete the export, and rename it over the previous file only on success. MaxPool refreshes these files locally within 30 seconds. The file path and its contents stay off the pool link.
 
@@ -291,7 +291,7 @@ Routing changes do not move requests already in flight.
 
 **Per-person routing** (team pools with `proxy.clients`). Each account belongs to at most one teammate per provider family, learned from use. A new chat goes to the person's own account when it has room, otherwise to an unassigned account (which becomes theirs), otherwise to a teammate's account at once — never a wait. A chat that had to use a teammate's account stays there and moves back once, at its next turn after the person's own account has room. Running chats are never moved for this. `e` on the routing screen (`m`) turns it off and on for that pool; off is the routing from before this setting existed. On a Mac linked to a team pool, `e` changes only the Mac's own switch: the team pool keeps its own, which the Mac shows on the routing screen (`Team pool <name>: on`). The team pool's switch is set on the machine that serves it, with `maxpool per-person on` or `maxpool per-person off` (no restart; the running pool applies it at its next config read, and the command waits for that). `maxpool per-person` shows the saved and running state. Each served request is logged as `[Maxpool] served person=<name> account=<account> …`; a name with spaces, `=`, quotes or control characters is printed as a JSON string, so every field reads back exactly. `maxpool status` shows the switch, the last 7 days' borrowed turns, each account's assignment and who it served lately. An `assignedTo` must be a `proxy.clients` name exactly (`Alice` is not `alice`): one that names no client is reported in the log and in `maxpool status` as "owner not found", and an exclusive account with such an owner serves nobody until the name is corrected.
 
-On a wide enough terminal the accounts table adds **Assigned to** (the person the account belongs to, with `only` when routing keeps everyone else off it), **Used by** (the people it served in the last 10 minutes, with `(borrowed)` after anyone who is not the assigned person), **Next renewal** and **Next charge**, read from the private subscription details above: a live z.ai probe for GLM, the registry file for Claude and ChatGPT. The columns take their room from the quota bars, which shrink to their narrowest before a column is dropped (Next charge goes first, Assigned to last); with a session reading Assigned to shows from about 118 columns and all four from about 187, and an 80-column terminal is unchanged. A `needs login` note after the bars keeps its room. A renewal date that has already passed reads `stale`, and a charge shows only beside a known renewal date. Anything unknown is `–`, never a default price. On a Mac, cloud rows show the cloud's assignment (`–` from an older cloud). Narrower terminals are unchanged, and the header reads `Per-person routing off` while the switch is off.
+On a wide enough terminal the accounts table adds **Assigned to** (the person the account belongs to, with `only` when routing keeps everyone else off it), **Used by** (the people it served in the last 10 minutes, with `(borrowed)` after anyone who is not the assigned person), **Next renewal** and **Next charge**, read from the private subscription details above: a live z.ai probe for GLM, the registry file for Claude and ChatGPT. The columns take their room from the quota bars, which shrink to their narrowest before a column is dropped (Next charge goes first, Assigned to last); with a session reading Assigned to shows from about 118 columns and all four from about 187, and an 80-column terminal is unchanged. A `needs login` note after the bars keeps its room. A renewal date that has already passed reads `stale`, and a price shows only beside a known renewal date. If every plan has auto-renew off and a known end date, the row shows `Ends YYYY-MM-DD` and `No charge`. The latest end date wins and reads `Ended` after that day (UTC). A dated renewal takes precedence. Unknowns show `–`, never a default price. On a Mac, cloud rows show the cloud's assignment (`–` from an older cloud). Narrower terminals are unchanged, and the header reads `Per-person routing off` while the switch is off.
 
 ### Run Claude Code through the proxy
 
@@ -433,13 +433,14 @@ Codex credits and GLM cards), through one shared planner:
   and at least two other compatible GLM accounts have room right now. Otherwise
   the card is spent at once. A weekly refusal from z.ai spends the card at once
   too, without waiting for the next quota check.
-- **GLM 5-hour cards** are spent only when the 5-hour window is at 100 percent and
-  the week is not. A full week is not something a 5-hour card can clear, so the
-  card waits for the weekly refill or a weekly card. A 5-hour card is never spent
-  early because it is about to expire.
+- **GLM 5-hour cards** normally reset a full 5-hour window. A dated 5-hour refusal
+  triggers an immediate check. MaxPool uses a card only if the same window is full
+  and no weekly limit blocks the account. On plans without a weekly limit, a
+  scheduled check can also use a card in its last 30 minutes if at least 30 percent
+  of the session is used and the free refill comes after the card expires.
 - **What happened to each reset** shows on the accounts screen, on a `Resets` line
   under the accounts (and on the web screen): spent at 100 percent, spent as last
-  resort with the share of the week used, or expired unused. The share is rounded
+  resort with the share of the window used, or expired unused. The share is rounded
   down, so a spend below the limit never reads as 100 percent. A weekly refusal
   and a manual spend are identified separately. If a reset disappears and the
   provider does not confirm it expired unused, its outcome is unknown. Each
