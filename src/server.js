@@ -1,18 +1,20 @@
 import { LinkedMessageEnvelope, finishInference, capacityDenial, noteMessageBody, noteMessageEvent, noteRoutingUsage } from './routing-service-analytics.js';
 import { createCodexClientRoute, isCodexClientPath } from './codex-client-route.js';
+import { PEER_BASE, codexPeerCaller } from './codex-link.js';
 import { fetchBoundedOpenAIResponse, fromOpenAIResponse, OPENAI_RESPONSES_URL, toOpenAIRequest, UnsupportedOpenAIRequest, webSearchesInTurn } from './openai-responses.js';
 import { nativeCodexHeaders, NATIVE_CODEX_RESPONSES_URL } from './codex-native.js';
 import { codexModelFor, validCodexCatalog } from './codex-model-routing.js';
-import { codexRateLimit, codexWeeklyRefusal } from './codex-quota.js';
+import { codexRateLimit, codexWeeklyRefusal, codexConcurrencyRefusal } from './codex-quota.js';
+import { ZAI_LIMIT_CODES, KIMI_LIMIT_TYPES } from './adaptive-limit.js';
 import { CLAIM_FRESH_MS, weeklyLimitReached } from './reset-policy.js';
 import { createHash, randomUUID } from 'node:crypto';
 import http from 'node:http';
-import { normalizeClientHeaders, rewriteMetadataUserIdRaw } from './client-identity.js';
+import { clientApp, isGlmModel, normalizeClientHeaders, rewriteMetadataUserIdRaw } from './client-identity.js';
 import { appendEventLog } from './event-log.js';
 import { atomicConfigUpdate } from './config.js';
 import { HOP_HEADER, nextHopCount, safeText } from './pool-link.js';
 import { admitSessionRequest, sessionCapRoot } from './session-cap.js';
-import { ThreadOwners, readThreadIntent, threadRefusalBody, isThreadlessAccount, isThreadedIntent } from './thread-gate.js';
+import { ThreadOwners, readThreadIntent, threadIntentOf, threadRefusalBody, isThreadlessAccount, isThreadedIntent } from './thread-gate.js';
 import { ProviderThinkingScrubber, scrubProviderResponseBody, scrubEnabledFor, foreignToolBlockText, describeScrub } from './provider-thinking-scrub.js';
 import { writeFile, mkdir } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
@@ -28,6 +30,9 @@ const gunzipAsync = promisify(gunzip);
 // so a header relayed from a pool further down the chain never counts. A gzip upload that
 // is refused by a pool that no longer says so (a rollback) is sent again uncompressed.
 export const LINK_GZIP_HEADER = 'x-maxpool-accept-encoding';
+// Account sharing across pools: a linked pool that has a route needing no overlap asks this
+// pool not to overlap (`no-overlap-first`); the answer is then a refusal with cause `overlap`.
+export const SHARING_HEADER = 'x-maxpool-sharing';
 // Decompressed request bodies above this are refused (a small gzip can expand without
 // bound). Anthropic's request limit is 32 MB; real requests are a few MB.
 const MAX_DECODED_BODY_BYTES = 64 * 1024 * 1024;
@@ -174,7 +179,13 @@ async function linkUploadBody(body, linkBase, requestInfo) {
 }
 import { modelFamily, organizationUnknownMatch, sameAccountIdentity, sameUser } from './oauth.js';
 import { resolveStickyBusyBudget } from './account-manager.js';
-import { LINK_PER_PERSON_HEADER, PIN_ELIGIBLE_HEADER, PIN_WARM_HEADER, SERVED_ACCOUNT_HEADER, MAX_ELIGIBLE_NAMES } from './per-person-routing.js';
+
+// The provider a chat BELONGS to, as the linked pool that sent a pin read it (routing-settings
+// design 3.1): the cloud reads that row of its move-over table, never the row of the provider
+// the hop sends the chat to. Only a pool sets it; a client's own value is dropped.
+const CHAT_PROVIDER_HEADER = 'x-maxpool-chat-provider';
+const CHAT_PROVIDERS = new Set(['claude', 'zai', 'kimi', 'codex']);
+import { LINK_PER_PERSON_HEADER, PIN_ELIGIBLE_HEADER, PIN_WARM_HEADER, SERVED_ACCOUNT_HEADER, MAX_ELIGIBLE_NAMES, perPersonFamily } from './per-person-routing.js';
 
 
 const HOP_BY_HOP_HEADERS = new Set([
@@ -183,6 +194,10 @@ const HOP_BY_HOP_HEADERS = new Set([
 ]);
 const MAXPOOL_HEADER_PREFIX = 'x-maxpool-';
 const MAX_HOPS_SRV = 2;
+// Only the serving pool knows whether the failed request could have run a hosted tool.
+// A linked edge must opt in; older workers give no permission to replay.
+const CODEX_REPLAY_HEADER = 'x-maxpool-codex-replay';
+const CODEX_REPLAY_PATH = `${PEER_BASE}/replay/v1/messages`;
 
 const DEFAULT_RETRY = {
   maxAttemptsPerRequest: 0,
@@ -514,6 +529,8 @@ export function createProxyServer(accountManager, config, hooks = {}) {
   // switch, its settings and each account's hand-set assignedTo / exclusive are read from
   // the live config on every use, so a TUI toggle or a synced edit applies at once.
   const perPersonClientNames = new Set(clientList.map(c => c.name).filter(n => typeof n === 'string' && n));
+  // ADAPTIVE PER-ACCOUNT LIMIT (2026-12-20): routing.limits, read live like perPerson.
+  accountManager.setLimitsSource?.(() => config.routing?.limits);
   accountManager.setPerPersonSource?.({
     getConfig: () => config.routing?.perPerson,
     getClientNames: () => perPersonClientNames,
@@ -522,7 +539,7 @@ export function createProxyServer(accountManager, config, hooks = {}) {
         if (!Array.isArray(list)) continue;
         const entry = list.find(e => e && e.name === name);
         if (entry) return typeof entry.assignedTo === 'string' && entry.assignedTo
-          ? { assignedTo: entry.assignedTo, exclusive: entry.exclusive === true } : null;
+          ? { assignedTo: entry.assignedTo, exclusive: entry.exclusive === true, locked: entry.locked === true } : null;
       }
       return null;
     },
@@ -589,7 +606,8 @@ export function createProxyServer(accountManager, config, hooks = {}) {
       if (draining) {
         try { res.setHeader('Connection', 'close'); } catch { /* headers may be sent */ }
       }
-      if (isCodexClientPath(req.url)) {
+      const privateReplay = req.url === CODEX_REPLAY_PATH || req.url.startsWith(`${CODEX_REPLAY_PATH}?`);
+      if (!privateReplay && isCodexClientPath(req.url)) {
         await serveNativeCodex(req, res, ++requestCounter);
         return;
       }
@@ -628,6 +646,21 @@ export function createProxyServer(accountManager, config, hooks = {}) {
           error: { type: 'authentication_error', message: strictClients ? 'Invalid or missing pool key' : 'Invalid proxy API key' },
         }));
       };
+
+      if (privateReplay) {
+        const peer = codexPeerCaller(req, config.proxy);
+        if (!peer || !caller.ok || caller.name !== peer || peer === 'legacy-key') {
+          rejectUnauthorized();
+          return;
+        }
+        if (req.method !== 'POST' || !headerValue(req.headers, 'x-maxpool-pin-account')
+          || req.headers[CODEX_REPLAY_HEADER] !== 'spent') {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: 'A pinned Messages replay is required.' } }));
+          return;
+        }
+        req.url = `/v1/messages${req.url.slice(CODEX_REPLAY_PATH.length)}`;
+      }
 
       // Account screen: a static page with NO data in it — it asks the viewer for
       // their pool key and reads /maxpool/status with it (which stays key-gated
@@ -1106,11 +1139,6 @@ export function createProxyServer(accountManager, config, hooks = {}) {
         const queueConfig = { ...DEFAULT_QUEUE, ...(config.queue || {}) };
         const canRetryBufferedBody = body.length <= retryConfig.maxRetryBufferBytes;
         requestInfo = describeRequest(req, body);
-        // THREAD REPLY SINK: one object per client request, shared BY REFERENCE through
-        // every `{ ...requestInfo }` copy the repair/retry paths make, so the reply id the
-        // serving attempt captures reaches this handler's finally (a field written on a
-        // copy never would — every turn of an effort-latched session is served on one).
-        requestInfo._threadSink = { attemptAccount: null, replyId: null, account: null };
         // Request clock: the direct client-gone line ("Client left after Xs" — request
         // age) and the retry-same patience rule read it. (The link path reports time on
         // THIS account, from lease.startedAt.) Was never set, so every direct-path
@@ -1132,6 +1160,10 @@ export function createProxyServer(accountManager, config, hooks = {}) {
         if (!canQueueBufferedBody) {
           requestInfo.queueBlockedReason = `request body ${body.length} bytes exceeds queue.maxQueuedBodyBytes ${maxQueuedBodyBytes}`;
         }
+        requestInfo.client = clientApp(req.headers);
+        // Z Code cannot be told to send a profile, and without one a request may use Claude
+        // accounts only. Set on the headers, so a linked pool reads the same.
+        if (requestInfo.client === 'zcode' && !headerValue(req.headers, 'x-maxpool-profile')) req.headers['x-maxpool-profile'] = 'all';
         requestInfo.profile = getMaxpoolProfile(req.headers);
         if (requestInfo.profile === 'codex' || requestInfo.openAIModel) requestInfo.onlyProvider = 'codex';
         const explicitProvider = headerValue(req.headers, 'x-maxpool-provider');
@@ -1144,9 +1176,17 @@ export function createProxyServer(accountManager, config, hooks = {}) {
         const pin = headerValue(req.headers, 'x-maxpool-pin-account');
         if (pin && req.callerName && req.callerName !== 'legacy-key') {
           requestInfo.pinAccount = String(pin);
+          // The provider the chat belongs to, as the linked pool that sent the pin read it.
+          const origin = String(headerValue(req.headers, CHAT_PROVIDER_HEADER) || '');
+          if (CHAT_PROVIDERS.has(origin)) requestInfo.linkOrigin = origin;
           // The hop the pin arrived on: >0 means a linked pool sent it (a bare one is an
           // older Mac's "legacy pin"); 0 is a client's own explicit pin.
           requestInfo.pinHop = String(headerValue(req.headers, HOP_HEADER) || '0').trim();
+          // Only a named, authenticated one-hop pin can carry the edge's replay state.
+          if (requestInfo.pinHop === '1' && requestInfo.codexCompatible) {
+            requestInfo.codexReplayOptIn = req.headers[CODEX_REPLAY_HEADER] === '1';
+            requestInfo.codexReplayUsed = req.headers[CODEX_REPLAY_HEADER] === 'spent';
+          }
           // NEGOTIATED PIN (per-person link protocol): a new Mac sends the cloud rows it
           // would accept beside its pick, and whether its pick is the conversation's warm
           // holder. Selection decides per person; with the switch off the pin is plain.
@@ -1158,6 +1198,9 @@ export function createProxyServer(accountManager, config, hooks = {}) {
             requestInfo.pinEligible = eligible;
             requestInfo.pinWarm = String(headerValue(req.headers, PIN_WARM_HEADER) || '') === '1';
           }
+          // SHARE AS LAST RESORT across pools: the linked pool has another route that needs
+          // no overlap, so this pool answers "overlap" instead of running beside someone.
+          requestInfo.sharingNoOverlapFirst = String(headerValue(req.headers, SHARING_HEADER) || '') === 'no-overlap-first';
         }
       else if (pin) {
         // A pin from a legacy-key link is silently dropped — the local pool has
@@ -1165,6 +1208,11 @@ export function createProxyServer(accountManager, config, hooks = {}) {
         // once instead (council review 2026-10-31: no warning fired anywhere).
         console.error('[Maxpool] x-maxpool-pin-account dropped: the link authenticated with the remote\'s legacy apiKey — mint a named client key (proxy.clients) so pins and per-person attribution work');
       }
+        if (privateReplay && (!requestInfo.codexCompatible || !requestInfo.codexReplayUsed)) {
+          ctx.status = 400;
+          sendErrorResponse(res, requestInfo, 400, { type: 'error', error: { type: 'invalid_request_error', message: 'A pinned Messages replay is required.' } });
+          return;
+        }
         requestInfo.sessionKey = headerValue(req.headers, 'x-maxpool-session');
         requestInfo.caller = req._caller || null;
         // Affinity key = terminal + conversation. Works without the session header
@@ -1173,6 +1221,7 @@ export function createProxyServer(accountManager, config, hooks = {}) {
           ? `${requestInfo.sessionKey || ''}:${requestInfo.conversationHash}` : null;
         if (req.method === 'POST' && /^\/v1\/messages(?:\?|$)/.test(req.url) && requestInfo.model) {
           const session = requestInfo.sessionKey || requestInfo.codexCacheThreadId;
+          requestInfo.modelRequest = true;
           requestInfo._service = accountManager.routingService?.begin({
             peer: Number(inboundHops) > 0, session: session ? JSON.stringify([requestInfo.caller, session]) : null,
           });
@@ -1188,6 +1237,7 @@ export function createProxyServer(accountManager, config, hooks = {}) {
           res.end(JSON.stringify({ input_tokens: Math.max(1, Math.ceil(body.length / 4)) }));
           return;
         }
+        accountManager.preferClaudeEndpoint?.(requestInfo);
         // Read per request (not captured at boot) so a config flip + seamless reload
         // takes effect on the next request with no restart.
         requestInfo.providerThinkingScrub = Boolean(config.providerThinkingScrub);
@@ -1226,17 +1276,14 @@ export function createProxyServer(accountManager, config, hooks = {}) {
         }
       } finally {
         clearInterval(reaperTimer);
-        // THREAD OWNERSHIP, recorded at terminal release: the reply id captured during
-        // the response (message_start for streaming, body id for non-streaming) belongs
-        // to the account that SERVED the turn — pin it so the next continue is judged
-        // by thread identity. Only a served (2xx-5xx upstream answer) turn reaches here
-        // with _threadReplyId set; refusals return before the fetch.
-        const sink = requestInfo?._threadSink;
-        if (sink?.replyId && sink.account) {
-          threadOwners.noteThreadId(sink.replyId, sink.account);
+        const cancelled = requestInfo._clientCancelled || ctx.status === 499 || (res.destroyed && !res.writableFinished);
+        if (ctx.codexReplayMoved) {
+          const completed = requestInfo._service?.terminal === 'completed' && !requestInfo._service.denied
+            && ctx.status >= 200 && ctx.status < 300
+            && (res.writableFinished || (res.writableEnded && !res.destroyed)) && !cancelled;
+          console.log(`[Maxpool] codex_502_recovery ${completed ? 'completed' : 'not_completed'}`);
         }
-        finishInference(requestInfo._service, ctx.status,
-          requestInfo._clientCancelled || ctx.status === 499 || (res.destroyed && !res.writableFinished));
+        finishInference(requestInfo._service, ctx.status, cancelled);
         accountManager.noteClientOutcome?.(requestInfo, ctx.status);
         hooks.onRequestEnd?.(reqId, {
           method: req.method, path: req.url,
@@ -1381,6 +1428,7 @@ async function relayRaw(req, res, upstream) {
     const responseHeaders = {};
     for (const [key, value] of upstreamRes.headers.entries()) {
       if (key === 'transfer-encoding' || key === 'connection') continue;
+      if (key === CODEX_REPLAY_HEADER) continue;   // hop-specific private verdict: never forwarded
       responseHeaders[key] = value;
     }
     res.writeHead(upstreamRes.status, responseHeaders);
@@ -1420,7 +1468,7 @@ function formatHeaders(headers) {
 }
 
 async function redeemCodexForRequest(req, res, requestInfo, hooks) {
-  if (!hooks.redeemCodexForRequest || !requestInfo.codexCompatible || requestInfo.pinAccount
+  if (!hooks.redeemCodexForRequest || !requestInfo.codexCompatible || requestInfo.pinAccount || requestInfo.codexReplayUsed
     || requestInfo._codexResetConsidered || req.aborted || res.destroyed || clientHasRealBytes(res, requestInfo)) return false;
   if (requestInfo.deadlineAt != null && requestInfo.deadlineAt - Date.now() < 10_000) return false;
   requestInfo._codexResetConsidered = true;
@@ -1436,7 +1484,13 @@ async function forwardRequest(
   retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody, excludedIndexes,
 ) {
   const configuredAttempts = Number(retryConfig.maxAttemptsPerRequest) || accountManager.accounts.length;
-  const maxAttempts = Math.max(1, configuredAttempts);
+  // A Codex 502 move consumes the last replay across both pools. No queue reset,
+  // retry-same or follow-on account selection may extend it.
+  if (requestInfo.codexReplayUsed) {
+    canRetryBufferedBody = false;
+    canQueueBufferedBody = false;
+  }
+  const maxAttempts = requestInfo.codexReplayUsed ? 1 : Math.max(1, configuredAttempts);
   // Which attempt of this request this step is. A step is judged on what ITS OWN
   // attempt delivered to the client, never on an earlier one's.
   const attempt = requestInfo._attemptSeq = (requestInfo._attemptSeq ?? 0) + 1;
@@ -1463,6 +1517,25 @@ async function forwardRequest(
         requestInfo = { ...requestInfo, effortRepaired: true };
       }
     }
+  }
+
+  // A session whose history already carried an unreadable image: repair before sending,
+  // so each later turn does not pay a rejected round-trip first.
+  const imageKey = damagedImageKey(requestInfo);
+  if (retryCount === 0 && !requestInfo.imagesRepaired && imageKey && damagedImageSessions.has(imageKey)) {
+    const pre = replaceUnreadableImages(body);
+    if (pre.body) {
+      body = pre.body;
+      // In place: the outer handler keeps reading this object after we return.
+      requestInfo.imagesRepaired = true;
+      // Never re-arm a retry that was switched off on purpose (a spent Codex replay).
+      if (!requestInfo.codexReplayUsed) canRetryBufferedBody = canRetryBufferedBody || body.length <= retryConfig.maxRetryBufferBytes;
+      markDamagedImageSession(imageKey);
+      console.log(`[Maxpool] Replaced ${pre.replaced} unreadable image(s) before sending [sess ${String(imageKey).slice(0, 8)}]`);
+    }
+    // A clean body does not clear the latch: a sibling request on the same session header
+    // (a subagent, a title call) carries no image, and clearing would make the next main
+    // turn pay a rejected send again. The bounded set ages the key out.
   }
 
   // ALSO repairs a transcript maxpool predicts Anthropic will reject (a provider web
@@ -1521,6 +1594,7 @@ async function forwardRequest(
   if (account && requestInfo._service) {
     const trace = requestInfo._service;
     trace.terminal = null;
+    trace.answer = trace.rejected = false;
     trace.limited = false;
     trace.denied = false;
     trace.usage = null;
@@ -1565,7 +1639,8 @@ async function forwardRequest(
         res.setHeader('x-maxpool-pin-refusal', requestInfo.pinRefusal || 'unavailable');
         if (pinned) {
           res.setHeader('x-maxpool-pin-inflight', String(pinned.inFlight || 0));
-          res.setHeader('x-maxpool-pin-limit', String(accountManager._pinBusyLimit(pinned)));
+          // The account's depth limit now (same as getStatus().pinBusyAt).
+          res.setHeader('x-maxpool-pin-limit', String(accountManager.pinDepthLimit(pinned)));
         }
       } catch { /* headers sent */ }
       sendErrorResponse(res, requestInfo, 503, { type: 'error', error: {
@@ -1752,29 +1827,70 @@ async function forwardRequest(
       // locally went live remotely). The remote pool owns its own accounts.
       if (/^x-maxpool-(zai|kimi)-/.test(lk)) continue;
       if (lk === 'x-maxpool-pin-account') continue;   // M4: only this pool sets a pin
-      if (lk === PIN_ELIGIBLE_HEADER || lk === PIN_WARM_HEADER) continue;   // same: only this pool sets them
+      if (lk === SHARING_HEADER) continue;             // hop-specific: only this pool sets it, below
+      if (lk === CHAT_PROVIDER_HEADER) continue;      // only this pool says which provider a chat belongs to
+      if (lk === PIN_ELIGIBLE_HEADER || lk === PIN_WARM_HEADER
+        || lk === 'x-teamclaude-pin-eligible' || lk === 'x-teamclaude-pin-warm') continue; // only this pool offers rows
       if (lk === 'x-maxpool-deadline-ms') continue;   // B4: ONE number — this hop computes its own below
+      if (lk === CODEX_REPLAY_HEADER || lk === 'x-teamclaude-codex-replay') continue;   // hop-specific: only this pool sets it, below
       linkHeaders[k] = v;
     }
     linkHeaders[HOP_HEADER] = String(hop);
     // person's pool key: the link row holds it; a mirror row carries its link's key
     linkHeaders['x-api-key'] = account.remote ? account.remote.key : account.credential;
     delete linkHeaders.authorization;
-    if (account.remote) linkHeaders['x-maxpool-pin-account'] = account.remote.remoteName;
+    if (account.remote) {
+      linkHeaders['x-maxpool-pin-account'] = account.remote.remoteName;
+      // The row of the move-over table the cloud must read for this chat (design 3.1): the
+      // provider the chat belongs to, never the one this hop sends it to. An older cloud
+      // ignores the header.
+      const origin = accountManager._chatProvider?.(requestInfo);
+      if (origin && CHAT_PROVIDERS.has(origin)) linkHeaders[CHAT_PROVIDER_HEADER] = origin;
+    }
     const linkBase = account.remote ? String(account.remote.url).replace(/\/+$/, '') : account.upstream;
     // NEGOTIATED PIN (per-person link protocol): toward a cloud that said it reads one, send
     // every cloud row this pool would accept for the request beside the pick, and whether
     // the pick is the conversation's warm holder. The cloud picks per person and names the
     // account it served. The plain pin stays in the request, so a cloud rolled back to an
     // older version serves it exactly as before.
-    if (account.remote && linkPerPersonCapable.get(linkBase)) {
+    // A replay is a single pin. Offering a set would let the cloud try a third account.
+    let linkOffered = [];   // the rows this hop's answer speaks for, beside the pick
+    if (account.remote && !requestInfo.codexReplayUsed && linkPerPersonCapable.get(linkBase)) {
       const names = accountManager.linkEligibleNames?.(account, requestInfo, excludedIndexes);
       if (names && names.length) {
         linkHeaders[PIN_ELIGIBLE_HEADER] = encodeEligibleNames(names);
+        linkOffered = names;
         if (accountManager.linkPickIsWarm?.(account, requestInfo)) linkHeaders[PIN_WARM_HEADER] = '1';
       }
     }
-    const linkUrl = `${linkBase}${req.url}`;
+    const linkedCodex = account.remote && account.provider === 'codex' && account.codexAuth === 'native'
+      && requestInfo.codexCompatible;
+    // Opt in even for an oversized body: the cloud must not independently
+    // retry it by negotiating another row. The edge still enforces its own buffer.
+    // A single pin restricts placement, not same-account timeout retries. Carry
+    // the spent budget even if the eligible alternate belongs to another family.
+    if (requestInfo.codexReplayUsed) linkHeaders[CODEX_REPLAY_HEADER] = 'spent';
+    else if (linkedCodex) linkHeaders[CODEX_REPLAY_HEADER] = '1';
+    // SHARE AS LAST RESORT (the edge's half): before the serving pool may run this request
+    // beside someone else's work, every other allowed route is tried without overlap. A
+    // cloud row offered alone reports "busy" when someone else is on it, and this pool then
+    // moves on to another row or provider instead of overlapping.
+    // Asked once per row for this request: a row that already answered "overlap" is not asked
+    // again, so when the other routes refuse too it serves beside that work, never a loop.
+    if (account.remote && accountManager.perPerson?.policy?.() === 'last-resort' && !requestInfo._overlapAsked?.has(account.name)) {
+      // Every other route the serving pool would not already weigh for this request: this
+      // pool's own accounts, another pool, or the same pool's other provider family.
+      const sameOffer = new Set([...excludedIndexes]);
+      for (const a of accountManager.accounts) {
+        if (a.remote?.linkName === account.remote.linkName && perPersonFamily(a) === perPersonFamily(account)) sameOffer.add(a.index);
+      }
+      if (accountManager.hasNonOverlappingRoute?.(requestInfo, sameOffer)) linkHeaders[SHARING_HEADER] = 'no-overlap-first';
+    }
+    // A worker that does not honor spent must refuse the private operation, not
+    // dispatch the body on its ordinary Messages route.
+    const linkedReplay = requestInfo.codexReplayUsed && req.method === 'POST';
+    const linkPath = linkedReplay ? `${CODEX_REPLAY_PATH}${req.url.slice('/v1/messages'.length)}` : req.url;
+    const linkUrl = `${linkBase}${linkPath}`;
     ctx.account = account.name;
     // The client-gone listener from the pre-response window would release the
     // lease a SECOND time when the stream closes normally — remove just the
@@ -1851,15 +1967,19 @@ async function forwardRequest(
         const hasBody = !['GET', 'HEAD'].includes(req.method);
         const upload = hasBody ? await linkUploadBody(body, linkBase, requestInfo) : { body: undefined, gzip: false };
         const sendHeaders = upload.gzip ? { ...linkHeaders, 'content-encoding': 'gzip' } : linkHeaders;
-        upRes = await fetch(linkUrl, { method: req.method, headers: sendHeaders, body: upload.body, duplex: 'half', signal: linkCtl.signal });
+        const redirect = linkedReplay ? 'error' : 'follow';
+        upRes = await fetch(linkUrl, { method: req.method, headers: sendHeaders, body: upload.body, duplex: 'half', signal: linkCtl.signal, redirect });
         noteLinkPerPersonCapability(linkBase, upRes.headers, linkHeaders[HOP_HEADER], upRes.status);
         const capable = noteLinkGzipCapability(linkBase, upRes.headers, linkHeaders[HOP_HEADER]);
         // Rollback window: a compressed upload refused by a pool that no longer says it reads
         // gzip is sent once more, uncompressed, before anything reaches the client.
-        if (upload.gzip && !capable && upRes.status >= 400) {
+        // A pin refusal means the cloud understood the request. A gateway error
+        // is not proof that a compressed Codex upload was rejected either.
+        if (upload.gzip && !capable && !upRes.headers.has('x-maxpool-pin-refusal')
+          && (linkedCodex || requestInfo.codexReplayUsed ? [400, 415].includes(upRes.status) : upRes.status >= 400)) {
           try { await upRes.arrayBuffer(); } catch { /* the refusal body is not needed */ }
           logFailedAttempt(account.name, `remote-${upRes.status}`, 'linked pool refused a compressed upload and no longer reads gzip', 'resent uncompressed');
-          upRes = await fetch(linkUrl, { method: req.method, headers: linkHeaders, body, duplex: 'half', signal: linkCtl.signal });
+          upRes = await fetch(linkUrl, { method: req.method, headers: linkHeaders, body, duplex: 'half', signal: linkCtl.signal, redirect });
           noteLinkGzipCapability(linkBase, upRes.headers, linkHeaders[HOP_HEADER]);
           noteLinkPerPersonCapability(linkBase, upRes.headers, linkHeaders[HOP_HEADER], upRes.status);
         }
@@ -1879,6 +1999,16 @@ async function forwardRequest(
       if (upRes.status >= 300) accountManager.settleSessionProviderAttempt?.(lease);
       linkStatus = upRes.status;
       ctx.status = upRes.status;
+      if (linkedReplay && [401, 404].includes(upRes.status) && !upRes.headers.has(LINK_GZIP_HEADER)
+        && !upRes.headers.has(LINK_PER_PERSON_HEADER) && !upRes.headers.has(CODEX_REPLAY_HEADER)
+        && !upRes.headers.has(SERVED_ACCOUNT_HEADER)) {
+        upRes.body?.cancel().catch(() => {});
+        finishLink({ neutral: true, status: 502, error: 'remote_replay_unsupported' });
+        ctx.status = 502;
+        logFailedAttempt(account.name, `remote-${upRes.status}`, 'linked pool did not accept the private replay operation', 'surfaced');
+        sendErrorResponse(res, requestInfo, 502, { type: 'error', error: { type: 'overloaded_error', message: 'Upstream returned 502' } });
+        return;
+      }
       // The linked pool refused the request's SHAPE (not Claude Code). The cloud
       // subscription accounts are healthy — exclude them (this mirror + every local
       // oauth row) and fail over to routes that CAN serve the shape (apikey/provider);
@@ -1938,7 +2068,7 @@ async function forwardRequest(
             // chunk stops it. Only the grace TIMER is cleared after the sleep; a committed
             // heartbeat keeps running. No lease and no queue ticket is held while waiting.
             const grace = armStreamForwardGrace(res, requestInfo, queueConfig, accountManager);
-            requestInfo._service?.wait();
+            requestInfo._service?.wait({ sticky: true });
             const stayed = await sleepUnlessClientGone(waitMs, req, res);
             requestInfo._service?.resume();
             if (grace) clearTimeout(grace);
@@ -1963,12 +2093,32 @@ async function forwardRequest(
           }
           (requestInfo._busyExcluded ||= new Set()).add(account.name);
           requestInfo._moveCause = 'busy';
+        } else if (refusal.cause === 'overlap') {
+          // The linked pool would only run this beside someone else's work, and this pool has
+          // another route that needs no overlap: move on now, no wait and no cooldown.
+          finishLink({ bounced: true, status: upRes.status, error: 'remote_pinned_overlap', refusal: 'overlap' });
+          // The answer covers every row offered beside the pick.
+          const asked = (requestInfo._overlapAsked ||= new Set()).add(account.name);
+          const offered = new Set(linkOffered);
+          for (const a of accountManager.accounts) {
+            if (a.remote?.linkName !== account.remote.linkName || !offered.has(a.remote.remoteName)
+              || perPersonFamily(a) !== perPersonFamily(account)) continue;
+            asked.add(a.name);
+            excludedIndexes.add(a.index);
+          }
+          requestInfo._moveCause = 'busy';
         } else if (refusal.cause === 'ineligible') {
           // The linked pool keeps THIS link's person off the row (another person's exclusive
           // account): not a fault of the row and not true for everyone, so no cooldown.
           // Left for this request, and for new picks until the next status poll says.
           finishLink({ bounced: true, status: upRes.status, error: 'remote_pinned_ineligible', refusal: 'ineligible' });
           accountManager.noteRemoteLinkUsable?.(account, false);
+          requestInfo._moveCause = 'wall';
+        } else if (refusal.cause === 'table') {
+          // The linked pool's move-over table keeps THIS chat off the row (its own provider
+          // still has room there). About the chat, never the row: no cooldown, and the row
+          // stays usable for every other chat.
+          finishLink({ bounced: true, status: upRes.status, error: 'remote_pinned_table', refusal: 'table' });
           requestInfo._moveCause = 'wall';
         } else if (refusal.cause === 'throttled') {
           // The linked pool's Anthropic egress is held: its Claude rows are out (Codex and
@@ -1986,7 +2136,7 @@ async function forwardRequest(
         }
         excludedIndexes.add(account.index);
         if (retryCount + 1 < maxAttempts && hasEligibleRoute(accountManager, requestInfo, excludedIndexes)) {
-          logFailedAttempt(account.name, `remote-${upRes.status}`, transport ? 'upstream connection dropped' : `linked pool refused before any byte (${refusal.cause})`, 'moved');
+          logFailedAttempt(account.name, `remote-${upRes.status}`, transport ? 'upstream connection dropped' : `linked pool refused before any byte (${refusal.cause})${refusalShape(refusal, linkHeaders)}`, 'moved');
           detachLinkClose();
           return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody, excludedIndexes);
         }
@@ -2024,9 +2174,31 @@ async function forwardRequest(
         sendErrorBody(res, requestInfo, 504, errorText, upRes.headers);
         return;
       }
-      // A request released from the queue already holds a committed keep-alive stream.
-      // An error on it is framed as an SSE error; a 2xx keeps the heartbeat until the
-      // first real chunk (below).
+      // Decide before either error relay. Keep edge pings running through the next hop.
+      // A linked 502 is not a tunnel failure. Only exclude the mirror that actually failed.
+      if (upRes.status === 502 && canRetryBufferedBody && linkHeaders[CODEX_REPLAY_HEADER] === '1'
+        && upRes.headers.get(CODEX_REPLAY_HEADER) === '1'
+        && upRes.headers.get(LINK_PER_PERSON_HEADER) === `v1; hop=${hop}`
+        && !upRes.headers.has('x-maxpool-pin-refusal')
+        && upRes.headers.get(SERVED_ACCOUNT_HEADER) === encodeURIComponent(account.remote.remoteName)
+        && (account.remote.remoteName === linkHeaders['x-maxpool-pin-account']
+          || parseEligibleNames(linkHeaders[PIN_ELIGIBLE_HEADER])?.has(account.remote.remoteName))
+        && !linkClientGone && !res.writableEnded && !clientHasRealBytes(res, requestInfo)
+        && retryCount + 1 < maxAttempts) {
+        const remaining = new Set(excludedIndexes).add(account.index);
+        if (hasEligibleRoute(accountManager, requestInfo, remaining)) {
+          upRes.body?.cancel().catch(() => {});
+          finishLink({ success: false, status: 502, error: 'remote_codex_502', scope: 'request' });
+          detachLinkClose();
+          requestInfo.codexReplayUsed = true;
+          ctx.codexReplayMoved = true;
+          requestInfo._moveCause = 'link';
+          logFailedAttempt(account.name, 'remote-502', 'Codex failed before output', 'moved');
+          return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir,
+            retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody, remaining);
+        }
+      }
+      // A held stream already has headers; frame the error as SSE.
       if (requestInfo.queueHeartbeatActive && upRes.status >= 400) {
         clearQueueHeartbeat(requestInfo);
         const errorText = await readErrorBody(upRes);
@@ -2037,7 +2209,7 @@ async function forwardRequest(
       }
       const outHeaders = {};
       // LINK_GZIP_HEADER is this pool's own (set at intake); a linked pool's must not override it.
-      upRes.headers.forEach((v, k) => { if (!HOP_BY_HOP_HEADERS.has(k) && k !== 'content-length' && k !== 'transfer-encoding' && k !== LINK_GZIP_HEADER && k !== LINK_PER_PERSON_HEADER && k !== SERVED_ACCOUNT_HEADER) outHeaders[k] = v; });
+      upRes.headers.forEach((v, k) => { if (!HOP_BY_HOP_HEADERS.has(k) && k !== 'content-length' && k !== 'transfer-encoding' && k !== LINK_GZIP_HEADER && k !== LINK_PER_PERSON_HEADER && k !== SERVED_ACCOUNT_HEADER && k !== CODEX_REPLAY_HEADER) outHeaders[k] = v; });
       // Headers committed exactly as before (review r4: the batch-7 deferral is REVERTED
       // — it let a stale grace timer commit keep-alive mid-failover, ERR_HTTP_HEADERS_SENT
       // on the next hop, and leaked pings into the real stream). Consequence, accepted:
@@ -2067,6 +2239,7 @@ async function forwardRequest(
       const linkOff = accountManager.perPerson?.config().enabled !== true;
       let linkAnswered = false;
       let linkNoted = false;
+      let linkThreadNoted = false;
       let linkBodyBytes = false;
       requestInfo._linkScan = null;
       if (upRes.body) {
@@ -2132,6 +2305,12 @@ async function forwardRequest(
                 accountManager.commitPerPersonServed?.(requestInfo, account);
               }
               tapLinkUsage(value, requestInfo);
+              // This pool relays the reply, so it learns the thread here: the next continued
+              // turn is then recognised as this chat's, on this side of the link too.
+              if (requestInfo._threaded && requestInfo._linkMessageId && !linkThreadNoted) {
+                linkThreadNoted = true;
+                threadOwners.noteThreadId(requestInfo._linkMessageId, account.name, requestInfo.conversationHash);
+              }
             }
             if (refusalTap && refusalTapBytes < 4096) { refusalTap.push(Buffer.from(value)); refusalTapBytes += value.length; }
             if (linkEntry) linkEntry.lastByteAt = Date.now();   // red team F3: proof the tunnel carries bytes
@@ -2304,14 +2483,12 @@ async function forwardRequest(
   // This account is about to serve the turn, so it holds the thread from here on.
   // Recorded optimistically: if the turn fails, the next one is refused anyway.
   // The reply's own message id is captured during the response (message_start / body
-  // head — see parseSSEEvent and the non-streaming read) and recorded at release, so
+  // head — see parseSSEEvent and the non-streaming read) and recorded there, so
   // the next continue is judged by THREAD identity rather than by terminal.
   threadOwners.noteServed(requestInfo.sessionKey, account.name, threadIntent);
   // Arm reply capture for THIS attempt only when the turn is threaded: a plain turn's
   // id names no thread, and recording it would push live thread holders out of the map.
-  if (requestInfo._threadSink) {
-    requestInfo._threadSink.attemptAccount = isThreadedIntent(threadIntent) ? account.name : null;
-  }
+  requestInfo._threadAccount = isThreadedIntent(threadIntent) ? account.name : null;
 
   let openAIRequest;
   let codexCacheKey;
@@ -2340,7 +2517,7 @@ async function forwardRequest(
     }
   }
   const upstreamBody = openAIRequest ? JSON.stringify(openAIRequest.body)
-    : rewriteBodyForAccount(body, account, { identity: requestInfo.accountIdentity });
+    : rewriteBodyForAccount(body, account, { identity: requestInfo.accountIdentity, client: requestInfo.client });
   const upstreamHeaders = openAI ? {
     authorization: `Bearer ${account.credential}`,
     ...(nativeCodex ? nativeCodexHeaders(account) : {}),
@@ -2415,6 +2592,7 @@ async function forwardRequest(
   const streamGraceTimer = armStreamForwardGrace(res, requestInfo, queueConfig, accountManager);
   try {
     let upstreamRes;
+    let codexWireStatus = null;
     // D (finding 5): THIS attempt's upstream forward start. ttfb is measured from
     // here — never from the request's arrival, which includes queue wait and the
     // earlier attempts of a failover.
@@ -2439,29 +2617,35 @@ async function forwardRequest(
           budget: requestInfo.codexSearchBudget,
         });
       };
-      const attemptedCredential = account.credential;
       upstreamRes = await fetchUpstream();
       if (openAI && upstreamRes.status === 401 && !signal.aborted) {
-        // A revoked or early-expired access token can be rejected before its
-        // saved expiry. Only the normal writer may refresh it, at most once
-        // per request. Reuse a credential another request already refreshed.
-        if (account.credential === attemptedCredential) await accountManager.ensureTokenFresh(account.index, true);
-        if (account.credential !== attemptedCredential && !signal.aborted) {
+        // Only the normal writer may refresh a rejected token. Reuse a token
+        // another request refreshed, but don't restart a spent turn or search.
+        if (upstreamHeaders.authorization === `Bearer ${account.credential}`) {
+          await accountManager.ensureTokenFresh(account.index, true);
+        }
+        if (upstreamHeaders.authorization !== `Bearer ${account.credential}` && !signal.aborted
+          && !requestInfo.codexReplayUsed && !(requestInfo.codexSearchBudget?.used > 0)) {
           await upstreamRes.body?.cancel();
           upstreamHeaders.authorization = `Bearer ${account.credential}`;
           upstreamRes = await fetchUpstream();
         }
       }
       if (upstreamRes.status >= 300) accountManager.settleSessionProviderAttempt?.(lease);
+      codexWireStatus = upstreamRes.status;
       if (openAI) upstreamRes = await fromOpenAIResponse(upstreamRes, {
-        model: requestInfo.model, stream: requestInfo.stream, upstreamModel: openAIModel,
+        model: requestInfo.model, stream: requestInfo.stream, upstreamModel: openAIModel, trace: requestInfo._service,
         upstreamEffort: openAIRequest.body.reasoning?.effort,
         defaultEffort: (account.quota?.codexModels ?? account.codexModels)?.find(m => m.slug === openAIModel)?.defaultEffort,
         toolNames: openAIRequest.toolNames, webSearch: openAIRequest.webSearch,
       });
     } finally {
       clearTimeout(ttfbTimer);
-      if (openAIRequest?.boundedSearch && requestInfo.codexSearchBudget?.used > 0) {
+      // A hosted search can have executed before a wire or translated 502. Block
+      // replay before the cloud's own retry, not only when granting the edge a move.
+      const uncertainSearch = nativeCodex && upstreamRes?.status === 502
+        && openAIRequest?.webSearch && openAIRequest.body.tool_choice !== 'none' && !openAIRequest.boundedSearch;
+      if (uncertainSearch || (openAIRequest?.boundedSearch && requestInfo.codexSearchBudget?.used > 0)) {
         // The search may have already run even though its answer is not visible.
         // Another pool has no copy of this request's remaining search budget.
         canRetryBufferedBody = false;
@@ -2536,6 +2720,8 @@ async function forwardRequest(
     // Retry/failover can only happen before response bytes are sent. Once a
     // streaming response starts, rerouting would corrupt Claude Code's stream.
     if (upstreamRes.status === 429) {
+      const refusalDepth = account.inFlight;
+      const observedLeaseSeq = account.lastAdaptiveLeaseSeq;
       const errorBody = await readErrorBody(upstreamRes);
       let retryAfter = parseRetryAfter(upstreamRes.headers.get('retry-after'))
         || parseProviderRetryAfter(errorBody, account.provider);
@@ -2697,10 +2883,16 @@ async function forwardRequest(
       accountManager.markRateLimited(account.index, retryAfter, {
         zaiSessionDeadline: resetAtMs,
         status: 429,
+        providerCode: providerErrorCode(errorBody),
         recordFailure: false,
         fingerprint: rateLimit.scope === 'unknown' ? rateLimit.fingerprint : null,
         modelScope: rateLimit.modelScope || null,
         modelWindow: nativeLimit?.modelWindow,
+        // Claude can learn from an isolated refusal only after the incident window.
+        limitSignal: concurrencyRefusal(account, rateLimitHeaders, errorBody, rateLimit, resetAtMs),
+        deferLearning: rateLimit.deferLearning && retryAfter < 30 * 60 && refusalDepth >= 2
+          ? { depth: refusalDepth, seq: observedLeaseSeq } : null,
+        lease,
       });
       // C2 REACTIVE CLAIM (2026-11-10): a 429 on the serving lease claims a held
       // reset AT ONCE, not after a full prober sweep. Only on the lease's LOCAL
@@ -2768,8 +2960,8 @@ async function forwardRequest(
       const queued = await queueAndRetry(
         `all routes failed after 429 from "${account.name}"`,
         req, res, body, accountManager, upstream, hooks, reqId, ctx, logDir,
-        retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canRetryBufferedBody, 'quota',
-        { attempt: [account.name, rlKind, `HTTP 429, benched ${retryAfter}s; no other route`] },
+        retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody, 'quota',
+        { attempt: [account.name, rlKind, `HTTP 429, benched ${retryAfter}s; no other route`], holdFor: account },
       );
       if (queued) return;
 
@@ -2802,6 +2994,15 @@ async function forwardRequest(
         accountManager.markRateLimited(account.index, PROVIDER_FORBIDDEN_COOLDOWN_SEC, { status: 403, recordFailure: false });
         accountManager.releaseAccount(lease, { neutral: true });
       } else {
+        // A wire or translated 401 can arrive after this credential was rotated.
+        if (openAI && upstreamHeaders.authorization !== `Bearer ${account.credential}`) {
+          accountManager.releaseAccount(lease, { neutral: true });
+          ctx.status = 502;
+          if (!res.destroyed && !res.writableEnded) {
+            sendErrorResponse(res, requestInfo, 502, { type: 'error', error: { type: 'overloaded_error', message: 'Upstream returned 502' } });
+          }
+          return;
+        }
         // 401 = genuinely bad/missing credentials → permanent disable (needs re-auth).
         accountManager.markAuthFailed(account.index, upstreamRes.status, 'auth_failed');
         accountManager.releaseAccount(lease, { status: upstreamRes.status, error: 'auth_failed' });
@@ -2921,7 +3122,12 @@ async function forwardRequest(
         logSections.push(`=== RESPONSE ${upstreamRes.status} — "${account.name}" cooling down, failing over ===\n${formatHeaders(upstreamRes.headers)}`);
       }
 
-      if (canRetryBufferedBody && retryCount + 1 < maxAttempts && !clientHasRealBytes(res, requestInfo)
+      // Only delegate the original, uncommitted attempt. After a cloud move or
+      // its first ping, keep the cloud's existing exclusions and retry budget.
+      const edgeDecides = nativeCodex && upstreamRes.status === 502 && requestInfo.codexReplayOptIn
+        && attempt === 1 && !repairCount && !res.headersSent && canRetryBufferedBody
+        && !res.writableEnded && !clientAlreadyGone(requestInfo) && !isThreadedIntent(threadIntent);
+      if (!edgeDecides && canRetryBufferedBody && retryCount + 1 < maxAttempts && !clientHasRealBytes(res, requestInfo)
         && hasEligibleRoute(accountManager, requestInfo, excludedIndexes)) {
         requestInfo._moveCause = 'link';
         logFailedAttempt(account.name, `upstream_${upstreamRes.status}`, 'retriable upstream status, cooling down', 'moved');
@@ -2934,10 +3140,16 @@ async function forwardRequest(
       const queued = await queueAndRetry(
         `all routes failed after ${upstreamRes.status} from "${account.name}"`,
         req, res, body, accountManager, upstream, hooks, reqId, ctx, logDir,
-        retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canRetryBufferedBody, 'capacity',
-        { attempt: [account.name, `upstream_${upstreamRes.status}`, 'retriable upstream status; no other route'] },
+        retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody, 'capacity',
+        { attempt: [account.name, `upstream_${upstreamRes.status}`, 'retriable upstream status; no other route'], holdFor: account },
       );
       if (queued) return;
+
+      if (nativeCodex && upstreamRes.status === 502) {
+        if (edgeDecides) res.setHeader(CODEX_REPLAY_HEADER, '1');
+        const origin = codexWireStatus === 502 ? 'http' : 'translated';
+        console.log(`[Maxpool] codex_502_${origin} replay=${edgeDecides ? 'allowed' : 'blocked'}`);
+      }
 
       ctx.status = upstreamRes.status;
       sendErrorResponse(res, requestInfo, upstreamRes.status, {
@@ -3051,8 +3263,15 @@ async function forwardRequest(
       // strip-and-retry below recovers the request. Charging it a failure cooled healthy
       // accounts and filled the screen with red counts (2026-10-31: 26 such 400s across
       // 14 sessions, every one recovered, while two accounts showed 39/40 failed).
+      // A damaged image in the client's history is the transcript's fault, not the account's.
+      const unreadableImage = upstreamRes.status === 400 && !openAI && isUnreadableImageRejection(errorBody);
+      const imageFix = unreadableImage && !requestInfo.imagesRepaired ? replaceUnreadableImages(body) : null;
+      if (unreadableImage && !imageFix?.body) {
+        console.log(`[Maxpool] Image rejection from "${account.name}" but no unreadable image to replace${requestInfo.imagesRepaired ? ' (already repaired)' : ''}; surfacing`);
+      }
       const neutral = Boolean(effortMode) || errorType === 'invalid_thinking_signature';
-      accountManager.releaseAccount(lease, neutral
+      const releaseNeutral = neutral || Boolean(imageFix?.body);
+      accountManager.releaseAccount(lease, releaseNeutral
         ? { status: upstreamRes.status, error: errorType, neutral: true }
         : { status: upstreamRes.status, error: errorType });
 
@@ -3114,6 +3333,18 @@ async function forwardRequest(
             canRetryBufferedBody, canQueueBufferedBody, excludedIndexes,
           );
         }
+      }
+
+      // UNREADABLE IMAGE REPAIR: replace the damaged images and resend on the same account.
+      // One-shot per request; the session is latched so later turns are repaired up front.
+      if (imageFix?.body && canRepairBody && resendAllowed(requestInfo)) {
+        markDamagedImageSession(damagedImageKey(requestInfo));
+        console.log(`[Maxpool] Replaced ${imageFix.replaced} unreadable image(s) in this session's history and retrying on "${account.name}" [sess ${String(damagedImageKey(requestInfo) || '?').slice(0, 8)}]`);
+        return forwardRequest(
+          req, res, imageFix.body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir,
+          retryConfig, queueConfig, { ...requestInfo, imagesRepaired: true, repairCount: repairCount + 1 },
+          imageFix.body.length <= retryConfig.maxRetryBufferBytes, canQueueBufferedBody, excludedIndexes,
+        );
       }
 
       // RECOVER-ON-CLAUDE (preferred over the provider pin below): the transcript
@@ -3235,8 +3466,8 @@ async function forwardRequest(
         }
       }
 
-      // React-and-heal: this transcript can't run on Claude (foreign server_tool_use
-      // id / thinking Anthropic can't validate). The 400 is pre-stream and the body
+      // React-and-heal: Claude refused THIS transcript although the server-tool ids and
+      // thinking it would refuse were repaired before the send. The 400 is pre-stream and the body
       // is buffered, so latch the session Anthropic-incompatible (sticky → once per
       // session) and retry PROVIDER-only, rather than surfacing the 400. Only worth
       // it when a provider can actually serve it (profile=all with a GLM/Kimi token).
@@ -3393,6 +3624,7 @@ async function forwardRequest(
       if (key === 'transfer-encoding' || key === 'connection') continue;
       // Strip content-encoding/content-length since fetch may auto-decompress
       if (key === 'content-encoding' || key === 'content-length') continue;
+      if (key === CODEX_REPLAY_HEADER) continue;   // hop-specific private verdict: never forwarded
       responseHeaders[key] = value;
     }
     // SERVED-ROUTE HEADERS (2026-11-26): the model echo below is normalized back to the
@@ -3403,7 +3635,7 @@ async function forwardRequest(
     if (SERVED_ROUTE_PROVIDERS.has(account.provider)) {
       responseHeaders[SERVED_PROVIDER_HEADER] = account.provider;
       if (!responseHeaders[SERVED_MODEL_HEADER]) {
-        const sent = servedModelFor(account, requestInfo.model);
+        const sent = servedModelFor(account, requestInfo.model, requestInfo.client);
         if (sent) responseHeaders[SERVED_MODEL_HEADER] = sent;
       }
     }
@@ -3741,8 +3973,8 @@ async function forwardRequest(
       const queued = !interrupted && await queueAndRetry(
         `all routes failed after network error from "${account.name}"`,
         req, res, body, accountManager, upstream, hooks, reqId, ctx, logDir,
-        retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canRetryBufferedBody, 'network',
-        { attempt: [account.name, transientKind, 'transient; no other route'] },
+        retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody, 'network',
+        { attempt: [account.name, transientKind, 'transient; no other route'], holdFor: account },
       );
       if (queued) return;
       // F3: a request with a deadline that ran out of routes on a first-byte timeout answers the request-scoped
@@ -3786,8 +4018,8 @@ async function forwardRequest(
     const queued = await queueAndRetry(
       `all routes failed after proxy error from "${account.name}"`,
       req, res, body, accountManager, upstream, hooks, reqId, ctx, logDir,
-      retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canRetryBufferedBody, 'proxy',
-      { attempt: [account.name, (err.code || err.message || 'error').toString().slice(0, 40), `no other route after ${err.message}`] },
+      retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody, 'proxy',
+      { attempt: [account.name, (err.code || err.message || 'error').toString().slice(0, 40), `no other route after ${err.message}`], holdFor: account },
     );
     if (queued) return;
     ctx.status = 502;
@@ -3876,12 +4108,23 @@ function nextStickyBusyWaitMs(attempt, retryAfterMs, spentMs, budgetMs, rand = M
  *  Claude conversation (its cache is on this row), a big prompt, nothing sent yet, and
  *  inside the client's patience (the attempt cap and the live budget: nextStickyBusyWaitMs). */
 function stickyBusyWaitEligible(account, requestInfo, res, queueConfig, accountManager, waitMs) {
-  if (requestInfo.isCountTokens || clientHasRealBytes(res, requestInfo)) return false;
-  if ((requestInfo.bodyBytes || 0) < STICKY_BUSY_MIN_BYTES) return false;
+  if (requestInfo.codexReplayUsed || requestInfo.isCountTokens || clientHasRealBytes(res, requestInfo)) return false;
+  // The wider wait (design 5.1, scheduler.wideBusyWait — off by default): any chat that is
+  // already on the account, of any type, local or cloud, with the one budget. Off, today's
+  // rule stands: a warm Claude chat on a cloud account with a request of 250 KB or more.
+  const wide = accountManager.scheduler?.wideBusyWait === true;
+  if (!wide && (requestInfo.bodyBytes || 0) < STICKY_BUSY_MIN_BYTES) return false;
   // Non-streaming waits only with a real deadline that still leaves time to move after.
   if (!requestInfo.stream && (requestInfo.deadlineAt == null
     || nonStreamRemainingMs(requestInfo) - waitMs < deadlineKnobs().NONSTREAM_MIN_MOVE_MS)) return false;
-  if (!accountManager.holdsWarmConversation?.(account, requestInfo)) return false;
+  if (!wide && !accountManager.holdsWarmConversation?.(account, requestInfo)) return false;
+  if (wide && !accountManager.holdsWarmConversation?.(account, requestInfo)) {
+    // Only a chat already ON this account waits for it; a new chat moves at once.
+    const key = accountManager._affinityKey?.(requestInfo);
+    if (!key || accountManager.conversationLastAccount?.get(key) !== account.name) return false;
+  }
+  // Adaptive limits: wait only when a slot is expected sooner than a move would cost.
+  if (accountManager.waitBeatsMove && !accountManager.waitBeatsMove(account, requestInfo)) return false;
   const ceilingMs = clientWaitCeilingMs(requestInfo, queueConfig);
   if (ceilingMs != null && Date.now() - (requestInfo.startedAt || Date.now()) + waitMs > ceilingMs) return false;
   return true;
@@ -3920,13 +4163,24 @@ async function readPinRefusal(upRes) {
     } catch { /* drained */ }
   }
   const header = String(upRes.headers.get('x-maxpool-pin-refusal') || '').toLowerCase();
-  const cause = ['busy', 'unavailable', 'throttled', 'ineligible'].includes(header) ? header
+  const cause = ['busy', 'unavailable', 'throttled', 'ineligible', 'table', 'overlap'].includes(header) ? header
     : bodyType === 'pinned_account_busy' ? 'busy'
       : bodyType === 'pinned_account_unavailable' ? 'unavailable'
         : retryAfterS != null && retryAfterS <= PIN_BUSY_MAX_RETRY_AFTER_S ? 'busy'
           : 'unavailable';
   return { cause, retryAfterS, bodyType, bodyText,
     inflight: num(upRes.headers.get('x-maxpool-pin-inflight')), limit: num(upRes.headers.get('x-maxpool-pin-limit')) };
+}
+
+/** What the refused negotiation looked like, for the "moved" log line: how many rows were
+ *  offered, whether the pick was the warm holder, and the depth the cloud reported. No
+ *  names. Empty for a bare pin with no depth headers. */
+function refusalShape(refusal, linkHeaders = {}) {
+  const parts = [];
+  const offered = linkHeaders[PIN_ELIGIBLE_HEADER] ? parseEligibleNames(linkHeaders[PIN_ELIGIBLE_HEADER])?.size : null;
+  if (offered != null) parts.push(`offered=${offered}`, `warm=${linkHeaders[PIN_WARM_HEADER] === '1' ? 1 : 0}`);
+  if (refusal?.inflight != null || refusal?.limit != null) parts.push(`depth=${refusal.inflight ?? '?'}/${refusal.limit ?? '?'}`);
+  return parts.length ? ` [${parts.join(' ')}]` : '';
 }
 
 /** Sleep `ms` unless the client leaves first. true = slept the whole time. */
@@ -3979,6 +4233,7 @@ function isProviderAuthStatus(status) {
  *  B10 — never re-send for a client that left; B6 — a non-streaming request with under the minimum
  *  time left is not re-sent (a fresh hop cannot finish). */
 function resendAllowed(requestInfo = {}) {
+  if (requestInfo.codexReplayUsed) return false;
   if (clientAlreadyGone(requestInfo)) {
     if (!requestInfo._clientGoneLogged) {
       requestInfo._clientGoneLogged = true;
@@ -4069,15 +4324,20 @@ function unavailableMessage(accountManager, requestInfo = {}, retryAfter, willRe
     return `No Codex account can serve this request right now.${wait}`;
   }
 
+  if (requestInfo.client === 'zcode' && isGlmModel(requestInfo.model)) {
+    const wait = willRecoverSoon && retryAfter > 0 ? ` Try again in about ${formatRetryDuration(retryAfter)}.` : '';
+    return `No GLM, ChatGPT or Kimi account can take this Z Code request right now.${wait}`;
+  }
+
   const incompat = accountManager._effectiveIncompatible?.(requestInfo) || { incompatible: false, homeProvider: null };
 
-  // An Anthropic-incompatible session is pinned to provider accounts — Anthropic
-  // 400s on its server_tool_use id / foreign thinking. "All Claude at limit" would
+  // Claude refused THIS chat's history once, even after repair, so it goes on with a provider.
+  // Other chats move between providers freely. "All Claude at limit" would
   // be the wrong story (Claude is irrelevant to it); say what actually blocks it.
   if (incompat.incompatible) {
     const fam = incompat.homeProvider === 'zai' ? 'GLM' : incompat.homeProvider === 'kimi' ? 'Kimi' : 'GLM/Kimi';
     const eta = Number.isFinite(retryAfter) && retryAfter > 0 ? ` Retry in ${retryAfter}s.` : '';
-    return `This session's transcript can only run on ${fam} — Claude rejects its server-tool ids/thinking on replay. No ${fam} provider is available right now.${eta} Check the x-maxpool-zai-token / x-maxpool-kimi-token headers, or resume with 'cc ${incompat.homeProvider === 'kimi' ? 'kimi' : 'glm'}'.`;
+    return `Claude refused this chat's history, so the chat continues on ${fam}. No ${fam} account is available right now.${eta} Check the x-maxpool-zai-token / x-maxpool-kimi-token headers, or resume with 'cc ${incompat.homeProvider === 'kimi' ? 'kimi' : 'glm'}'.`;
   }
 
   // A large-context session (a provider already 400'd it as too big for its ~256K leg):
@@ -4118,14 +4378,14 @@ function unavailableMessage(accountManager, requestInfo = {}, retryAfter, willRe
   // made a 1-enabled-account pool report "all 9 accounts at their limit".
   const claudeCount = accountManager.accounts.filter(a => a.type !== 'provider' && a.enabled !== false).length;
   // Only name the providers when this pool HAS them AND they are actually allowed to
-  // serve this request. With crossProviderFallbackPolicy 'never' (the default) they are
+  // serve this request. A provider set to Never (Kimi's default) is
   // barred by POLICY, not saturated — saying they are "at their limit" is a lie that
   // hides the real, one-keypress fix. Name the switch instead.
   const providerAccounts = accountManager.accounts.filter(a => a.type === 'provider');
-  const providersUsable = providerAccounts.some(a => a.enabled !== false
-    && accountManager._claudeFallbackFor?.(a.provider) !== 'never');
-  const providersClause = providerAccounts.length && providersUsable
-    ? ' and the GLM/Kimi providers' : '';
+  const usableNames = [['zai', 'GLM'], ['kimi', 'Kimi']].filter(([p]) => providerAccounts.some(a => a.provider === p
+    && a.enabled !== false && accountManager._claudeFallbackFor?.(p) !== 'never')).map(([, name]) => name);
+  const providersUsable = usableNames.length > 0;
+  const providersClause = usableNames.length === 2 ? ' and the GLM/Kimi providers' : providersUsable ? ` and the ${usableNames[0]} accounts` : '';
   const providersBarredHint = providerAccounts.length && !providersUsable
     ? ' GLM and Kimi are switched off for Claude sessions — turn one on with m then g if you want them to cover this.'
     : '';
@@ -4166,7 +4426,71 @@ function unavailableMessage(accountManager, requestInfo = {}, retryAfter, willRe
     return `No account can take this request right now — ${what}, not out of quota${offNote}. Retry in ~${formatRetryDuration(retryAfter)}; it clears on its own.${providersBarredHint}`;
   }
 
+  // Which side is actually holding the request up? The one-line summary said "all N
+  // Claude accounts and the GLM/Kimi providers are … at their limit" whenever ANY route
+  // was missing, so a GLM-only slowdown read as a Claude problem and sent the reader to
+  // the Claude rows. Classify each enabled row by the retry oracle's cause: when every
+  // provider is blocked SHORT (a rate-limit bench or its learned concurrency limit,
+  // seconds to minutes) while the Claude rows are blocked LONG (out of quota, or
+  // off), the provider accounts are the momentary part and the Claude rows are out of
+  // quota — say both, never "momentarily" about the Claude rows.
+  {
+    const split = providerVersusClaudeBlock(accountManager, requestInfo);
+    if (split) {
+      const label = providerLabel(split.providers);
+      const claudePart = split.claude === 'quota'
+        ? `the ${split.claudeCount} Claude account${split.claudeCount === 1 ? ' is' : 's are'} out of quota`
+        : 'no Claude account is enabled';
+      return `No account can take this request right now — the ${label} account${split.providers.length === 1 ? ' is' : 's are'} ${waitLong ? 'at their limit' : 'momentarily at their limit'}; ${claudePart}. Retry in ~${formatRetryDuration(retryAfter)}.${providersBarredHint}`;
+    }
+  }
   return `No account can take this request right now — all ${claudeCount} Claude account${claudeCount === 1 ? '' : 's'}${providersClause} are ${waitLong ? 'at their limit' : 'momentarily at their limit'}. Retry in ~${formatRetryDuration(retryAfter)}.${providersBarredHint}`;
+}
+
+function enabledProviders(accountManager) {
+  return accountManager.accounts.filter(a => a.type === 'provider' && a.enabled !== false);
+}
+
+const PROVIDER_SHORT_CAUSES = new Set(['rate_limited', 'concurrency_cap']);
+const CLAUDE_LONG_CAUSES = new Set(['weekly_exhausted', 'session_exhausted', 'disabled']);
+
+/** Classify the enabled rows for unavailableMessage. Returns null (caller keeps its
+ *  generic sentence) unless the manager exposes the oracle, at least one enabled
+ *  provider row is blocked for a SHORT cause, every enabled provider row is blocked
+ *  short with a recovery inside SHORT_RECOVERY_MS, and every Claude row is blocked
+ *  LONG (out of quota) or none is enabled. */
+function providerVersusClaudeBlock(accountManager, requestInfo = {}) {
+  const isAvailable = accountManager._isAvailable;
+  const retryInfo = accountManager._retryInfo;
+  if (typeof isAvailable !== 'function' || typeof retryInfo !== 'function') return null;
+  const now = Date.now();
+  const SHORT_RECOVERY_MS = 15 * 60 * 1000;
+  const providers = enabledProviders(accountManager);
+  if (!providers.length) return null;
+  // Every provider row: blocked, by a short cause, recovering within the window.
+  for (const a of providers) {
+    if (isAvailable.call(accountManager, a, { allowWeeklyReserve: true, allowWeeklyCritical: true, now })) return null;
+    const { cause, retryAt } = retryInfo.call(accountManager, a, null, now);
+    if (!PROVIDER_SHORT_CAUSES.has(cause)) return null;
+    if (Number.isFinite(retryAt) && retryAt - now > SHORT_RECOVERY_MS) return null;
+  }
+  // Every Claude row: disabled, or blocked by a long (quota) cause.
+  const claudeRows = accountManager.accounts.filter(a => a.type !== 'provider');
+  const claudeEnabled = claudeRows.filter(a => a.enabled !== false);
+  if (!claudeRows.every(a => {
+    if (a.enabled === false) return true;
+    const opts = { allowWeeklyReserve: true, allowWeeklyCritical: true, now };
+    const model = accountManager._availabilityModel?.(a, requestInfo);
+    if (model) opts.model = model;
+    if (isAvailable.call(accountManager, a, opts)) return false;
+    return CLAUDE_LONG_CAUSES.has(retryInfo.call(accountManager, a, null, now).cause);
+  })) return null;
+  return { providers, claude: claudeEnabled.length ? 'quota' : 'none', claudeCount: claudeEnabled.length };
+}
+
+function providerLabel(providers) {
+  const names = [...new Set(providers.map(a => (a.provider === 'zai' ? 'GLM' : a.provider === 'kimi' ? 'Kimi' : 'GLM/Kimi')))];
+  return names.join(' and ') || 'GLM/Kimi';
 }
 
 // A provider (GLM/Kimi) rejecting a request whose token count exceeds its context
@@ -4209,7 +4533,7 @@ function isContextLengthError(errorBody) {
   return /exceeded model token limit|maximum context length|context length exceeded|context window (?:size )?(?:exceeded|too)|prompt is too long|input is too long|reduce the length of|too many (?:input )?tokens|request too large/i.test(errorBody);
 }
 
-export const __serverTest = { decodeRequestBody, linkUploadBody, noteLinkGzipCapability, linkGzipCapable, noteLinkPerPersonCapability, linkPerPersonCapable, parseEligibleNames, encodeEligibleNames, linkServedRow, linkMirrorNamed, scanLinkChunk, queueAndRetryInner, nextStickyBusyWaitMs, readPinRefusal, sleepUnlessClientGone, stickyBusyWaitEligible, stickyBusyBudgetMs, usageFromSseData, usageFromBodyTail, tapLinkUsage, parseSSEEvent, extractUsageFromBody, threadOwners: () => threadOwners, stickyKnobs: () => ({ PIN_BUSY_MAX_RETRY_AFTER_S, STICKY_BUSY_MAX_ATTEMPTS, STICKY_BUSY_MIN_BYTES, STICKY_BUSY_WAIT_CAP_MS }), hasEligibleRoute, resendAllowed, directiveOnlySystemMessages, rewriteBodyForAccount, sanitizeBlocksForProvider, reanchorOrphanedSystemMessages, unavailableMessage, computeQueueWindowMs, networkHoldAllowance, networkLifetimeRemainingMs, networkMaxHolds: NETWORK_MAX_HOLDS, waitForAvailableRoute, isRetriableUpstreamStatus, classifyEffortRejection, repairEffort, isCapacitySignalStatus, isStrippableThinkingBlock, stripForeignThinkingBlocks, parseRejectedBlockPath, stripRejectedBlockClass, peekRejectedBlockType, describeRejectedBlock, headerValue, getMaxpoolProfile, ensureQueueHeartbeat, ensureQueueHeartbeatInterval, clearQueueHeartbeat, commitStreamGraceHeartbeat, describeRequest, classifyRateLimit, weeklyRefusalOf, isRequestShapeRefusal, looksLikeClaudeCode, parseProviderRetryAfter, secondsUntilParsedTime, detectTranscriptOrigin, isAnthropicIncompatBody, isContextLengthError, isProviderParamRejection, describeBodyShape, logFailedAttempt, isRequestScopedTimeout, clientWaitCeilingMs, scaledTtfbMs, retrySameEligible, parsePatience, computeDeadline, computeLinkHop, nonStreamFirstByteWait, nonStreamBodyWait, nonStreamRemainingMs, deadlineKnobs, deadlineErrorPayload, ttfbKnobs: () => ({ UPSTREAM_TTFB_MS, TTFB_MS_PER_BYTE, BIG_PROMPT_BYTES, CLI_STREAM_CEILING_MS }), streamResponse, startIdleRequestReaper, normalizeModelEcho, classifyHeldStreamPrefix };
+export const __serverTest = { refusalShape, replaceUnreadableImages, isUnreadableImageRejection, decodeRequestBody, linkUploadBody, noteLinkGzipCapability, linkGzipCapable, noteLinkPerPersonCapability, linkPerPersonCapable, parseEligibleNames, encodeEligibleNames, linkServedRow, linkMirrorNamed, scanLinkChunk, queueAndRetryInner, nextStickyBusyWaitMs, readPinRefusal, sleepUnlessClientGone, stickyBusyWaitEligible, stickyBusyBudgetMs, usageFromSseData, usageFromBodyTail, tapLinkUsage, parseSSEEvent, extractUsageFromBody, threadOwners: () => threadOwners, stickyKnobs: () => ({ PIN_BUSY_MAX_RETRY_AFTER_S, STICKY_BUSY_MAX_ATTEMPTS, STICKY_BUSY_MIN_BYTES, STICKY_BUSY_WAIT_CAP_MS }), hasEligibleRoute, resendAllowed, directiveOnlySystemMessages, rewriteBodyForAccount, sanitizeBlocksForProvider, reanchorOrphanedSystemMessages, unavailableMessage, computeQueueWindowMs, networkHoldAllowance, networkLifetimeRemainingMs, networkMaxHolds: NETWORK_MAX_HOLDS, waitForAvailableRoute, isRetriableUpstreamStatus, classifyEffortRejection, repairEffort, isCapacitySignalStatus, isStrippableThinkingBlock, stripForeignThinkingBlocks, parseRejectedBlockPath, stripRejectedBlockClass, peekRejectedBlockType, describeRejectedBlock, headerValue, getMaxpoolProfile, ensureQueueHeartbeat, ensureQueueHeartbeatInterval, clearQueueHeartbeat, commitStreamGraceHeartbeat, describeRequest, classifyRateLimit, weeklyRefusalOf, concurrencyRefusal, isRequestShapeRefusal, looksLikeClaudeCode, parseProviderRetryAfter, secondsUntilParsedTime, detectTranscriptOrigin, isAnthropicIncompatBody, isContextLengthError, isProviderParamRejection, describeBodyShape, logFailedAttempt, isRequestScopedTimeout, clientWaitCeilingMs, scaledTtfbMs, retrySameEligible, parsePatience, computeDeadline, computeLinkHop, nonStreamFirstByteWait, nonStreamBodyWait, nonStreamRemainingMs, deadlineKnobs, deadlineErrorPayload, ttfbKnobs: () => ({ UPSTREAM_TTFB_MS, TTFB_MS_PER_BYTE, BIG_PROMPT_BYTES, CLI_STREAM_CEILING_MS }), streamResponse, startIdleRequestReaper, normalizeModelEcho, classifyHeldStreamPrefix };
 
 async function readErrorBody(upstreamRes, limitBytes = 64 * 1024) {
   if (!upstreamRes.body) return '';
@@ -4245,6 +4569,15 @@ function zaiResetAtMs(message) {
   if (!stamp || !/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?$/i.test(stamp)) return null;
   const zoned = /Z$|[+-]\d{2}:?\d{2}$/i.test(stamp);
   return Date.parse(stamp.replace(' ', 'T') + (zoned ? '' : '+08:00'));
+}
+
+/** The provider's numeric error code from a 429 body (JSON `code`, or `error.code`):
+ *  digits only, so nothing else from the body can reach a log line. */
+function providerErrorCode(body) {
+  const parsed = parseJsonError(body);
+  const raw = parsed?.code ?? parsed?.error?.code;
+  const text = String(raw ?? '');
+  return /^\d{1,8}$/.test(text) ? text : null;
 }
 
 function fiveHourRefusalAt(account, body) {
@@ -4330,6 +4663,22 @@ function isRequestShapeRefusal(headers, errorBody, requestBody) {
 // round a full window to 0.999. Shared by classifyRateLimit and weeklyRefusalOf.
 const RATE_LIMIT_EXHAUSTION_FLOOR = 0.999;
 
+/** Immediate concurrency evidence. Claude quota, overload and ambiguous refusals
+ * never qualify; eligible ambiguous 429s take the deferred path instead. */
+function concurrencyRefusal(account, headers, errorBody, rateLimit, zaiDeadline) {
+  if (account.remote || rateLimit?.modelScope) return false;
+  if (account.type === 'provider') {
+    if (account.provider === 'zai') return zaiDeadline == null && ZAI_LIMIT_CODES.has(providerErrorCode(errorBody) || '');
+    if (account.provider === 'kimi') return KIMI_LIMIT_TYPES.has(String(parseJsonError(errorBody)?.type || ''));
+    return false;
+  }
+  if (account.provider === 'codex') {
+    const code = headerValue(headers || {}, 'x-maxpool-openai-error-code') || parseJsonError(errorBody)?.code;
+    return codexConcurrencyRefusal(headers, code);
+  }
+  return false;
+}
+
 /** Is this 429 the provider refusing the account for its WEEKLY limit? Returns
  *  `{ window: 'weekly', weeklyUtil }` (the reading the refusal carried, null when none)
  *  or null for any other refusal: a per-model sub-limit, a five-hour limit, a shared
@@ -4410,24 +4759,25 @@ function classifyRateLimit(account, headers, body, opts = {}) {
     (fam && haveUnifiedEvidence && unifiedNotExhausted && Number.isFinite(retryAfter) && retryAfter >= 30 * 60)
       ? fam : null;
 
+  const explicitSharedThrottle =
+    message.includes('not your usage limit')
+    || message.includes('temporarily limiting requests')
+    || message.includes('server is temporarily limiting')
+    || type === 'overloaded_error';
+
   const quotaHeaderExhaustion =
     unifiedStatus === 'rejected'
     || (Number.isFinite(fiveHour) && fiveHour >= EXHAUSTION_FLOOR)
     || (Number.isFinite(weekly) && weekly >= EXHAUSTION_FLOOR)
     || (headers['anthropic-ratelimit-tokens-remaining'] != null && tokensRemaining <= 0)
     || (headers['anthropic-ratelimit-requests-remaining'] != null && requestsRemaining <= 0);
-  if (quotaHeaderExhaustion) return { scope: 'account', fingerprint: null, modelScope };
+  if (quotaHeaderExhaustion) return { scope: 'account', quota: true, fingerprint: null, modelScope: explicitSharedThrottle ? null : modelScope };
 
   const quotaBodyExhaustion =
     /\b(account|plan|session|weekly|quota)\b.{0,40}\b(exhausted|limit|exceeded|reached)\b/i.test(message)
     || /\busage\b.{0,40}\b(exhausted|exceeded|reached)\b/i.test(message);
-  if (quotaBodyExhaustion) return { scope: 'account', fingerprint: null, modelScope };
+  if (quotaBodyExhaustion) return { scope: 'account', quota: true, fingerprint: null, modelScope: explicitSharedThrottle ? null : modelScope };
 
-  const explicitSharedThrottle =
-    message.includes('not your usage limit')
-    || message.includes('temporarily limiting requests')
-    || message.includes('server is temporarily limiting')
-    || type === 'overloaded_error';
   const normalized = `${type}:${message}`
     .replace(/\b[0-9a-f]{8,}\b/gi, '#')
     .replace(/\b\d+\b/g, '#')
@@ -4435,7 +4785,14 @@ function classifyRateLimit(account, headers, body, opts = {}) {
     .trim()
     .slice(0, 240);
   if (explicitSharedThrottle) return { scope: 'upstream', fingerprint: normalized || 'explicit_429' };
-  return { scope: 'unknown', fingerprint: normalized || 'unknown_429' };
+  if (modelScope) return { scope: 'account', fingerprint: null, modelScope };
+  const healthyWindow = (key, utilization) => Boolean(String(headers[key] ?? '').trim())
+    && utilization >= 0 && utilization < EXHAUSTION_FLOOR;
+  const deferLearning = unifiedStatus === 'allowed' && type === 'rate_limit_error'
+    && !message.includes('usage limit')
+    && healthyWindow('anthropic-ratelimit-unified-5h-utilization', fiveHour)
+    && healthyWindow('anthropic-ratelimit-unified-7d-utilization', weekly);
+  return { scope: 'unknown', fingerprint: normalized || 'unknown_429', deferLearning };
 }
 
 function overloadFingerprint(errorBody, requestBody) {
@@ -4655,6 +5012,74 @@ function reanchorOrphanedSystemMessages(messages) {
   return { messages: out, inserted };
 }
 
+
+
+// UNREADABLE IMAGE REPAIR (2026-12-18). A transcript scrubber rewrote part of the BASE64
+// of screenshots stored in tool results (a credential pattern matched inside image data),
+// so the stored image is no longer valid base64. The client resends that history every
+// turn and every upstream refuses it: Anthropic names it ("…image.source.base64: invalid
+// base64 data"), z.ai answers "[1214][messages[0].content[0].file must contain at least
+// one of file_id, file_url, or file_data]". Measured on the owner's session: the same
+// body without the damaged images returned 200 from z.ai. The image cannot be recovered,
+// so it is replaced by a text note; every other block and the tool pairing stay.
+const UNREADABLE_IMAGE_NOTE = '[image removed: its stored data was damaged and could not be read; if it matters, ask the user to share it again]';
+const damagedImageSessions = new Set();
+const DAMAGED_IMAGE_SESSIONS_MAX = 2000;
+
+function isUnreadableImageRejection(errorBody) {
+  const s = String(errorBody || '');
+  return /\[1214\]\[messages\[\d+\]\.content\[\d+\]\.file must contain at least one of file_id, file_url, or file_data\]/.test(s)
+    || /image\.source\.base64: invalid base64 data/i.test(s);
+}
+
+function isReadableBase64(data) {
+  if (typeof data !== 'string') return false;
+  const compact = data.replace(/\s+/g, '');
+  return compact.length % 4 === 0 && /^[A-Za-z0-9+/]*={0,2}$/.test(compact);
+}
+
+function isUnreadableImage(block) {
+  return block?.type === 'image' && block.source?.type === 'base64' && !isReadableBase64(block.source.data);
+}
+
+function replaceUnreadableImages(body) {
+  // Cheap guard: a body with no image block is never parsed (a latched session pays this
+  // on every turn, and most turns carry no image at all).
+  const raw = Buffer.isBuffer(body) ? body : Buffer.from(String(body));
+  if (!raw.includes('"image"')) return { body: null, replaced: 0 };
+  try {
+    const json = JSON.parse(Buffer.isBuffer(body) ? body.toString('utf8') : String(body));
+    if (!Array.isArray(json?.messages)) return { body: null, replaced: 0 };
+    let replaced = 0;
+    const fix = (blocks) => blocks.map(block => {
+      if (isUnreadableImage(block)) { replaced++; return { type: 'text', text: UNREADABLE_IMAGE_NOTE }; }
+      if (block?.type === 'tool_result' && Array.isArray(block.content)) {
+        const inner = fix(block.content);
+        return inner.some((b, i) => b !== block.content[i]) ? { ...block, content: inner } : block;
+      }
+      return block;
+    });
+    json.messages = json.messages.map(m => (Array.isArray(m?.content) ? { ...m, content: fix(m.content) } : m));
+    if (!replaced) return { body: null, replaced: 0 };
+    return { body: Buffer.from(JSON.stringify(json)), replaced };
+  } catch {
+    return { body: null, replaced: 0 };
+  }
+}
+
+// The latch key: the client's session header, else the conversation's affinity hash
+// (a bare `claude` sends no session header). In memory only: after a restart the first
+// turn pays one rejected send and latches again.
+function damagedImageKey(requestInfo) {
+  return requestInfo?.sessionKey || requestInfo?.affinityKey || null;
+}
+
+function markDamagedImageSession(key) {
+  if (!key) return;
+  damagedImageSessions.delete(key);   // refresh: least recently repaired leaves first
+  if (damagedImageSessions.size >= DAMAGED_IMAGE_SESSIONS_MAX) damagedImageSessions.delete(damagedImageSessions.values().next().value);
+  damagedImageSessions.add(key);
+}
 
 /**
  * Last-resort repair driven by the upstream's own coordinate, for a rejected block no
@@ -4975,6 +5400,7 @@ function sendErrorBody(res, requestInfo, status, body, headers) {
     if (key === 'content-encoding' || key === 'content-length') continue;
     if (key === LINK_GZIP_HEADER) continue;   // this pool's own, set at intake
     if (key === LINK_PER_PERSON_HEADER || key === SERVED_ACCOUNT_HEADER) continue;   // same
+    if (key === CODEX_REPLAY_HEADER) continue;   // hop-specific private verdict: never leaves this pool
     responseHeaders[key] = value;
   }
   responseHeaders['content-type'] ||= 'application/json';
@@ -5033,6 +5459,8 @@ async function queueAndRetry(...args) {
   if (!desc || !Array.isArray(desc.attempt)) return queueAndRetryInner(...args, null, null);
   const inner = args.slice(0, -1);
   const [acct, kind, detail] = desc.attempt;
+  // A body too large to replay may wait for the account that refused it, and for no other.
+  const holdFor = desc.holdFor || null;
   let held = false;
   let finalized = false;
   const onHold = () => {
@@ -5046,7 +5474,7 @@ async function queueAndRetry(...args) {
     if (held) console.log(`[Maxpool] hold gave up for the (${kind}) attempt on "${acct}" → surfaced`);
     else logFailedAttempt(acct, kind, `${detail}; not held`, 'surfaced');
   };
-  const result = await queueAndRetryInner(...inner, onGiveUp, onHold);
+  const result = await queueAndRetryInner(...inner, onGiveUp, onHold, holdFor);
   if (!result) onGiveUp();
   return result;
 }
@@ -5054,7 +5482,7 @@ async function queueAndRetry(...args) {
 async function queueAndRetryInner(
   reason, req, res, body, accountManager, upstream, hooks, reqId, ctx, logDir,
   retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody = canRetryBufferedBody, cause = 'quota',
-  onGiveUp = null, onHold = null,
+  onGiveUp = null, onHold = null, holdFor = null,
 ) {
   const giveUp = (msg) => { onGiveUp?.(); return finishQueuedStreamIfNeeded(res, requestInfo, msg); };
   if (!queueConfig.enabled || !canQueueBufferedBody || (res.headersSent && !requestInfo.queueHeartbeatActive) || res.destroyed || res.closed) {
@@ -5073,11 +5501,23 @@ async function queueAndRetryInner(
   // nextRetryForRequest reports no finite recovery (all accounts genuinely gone), so
   // a real outage doesn't spin. Non-streaming requests get a shorter hold (no keepalive).
   if (cause === 'proxy') return false;
+  // A Claude-only call (the connector list) waits out a brief drop, but not after a silent
+  // account has already kept it longer than that wait. A linked pool's 503 is 'network' too.
+  if (cause === 'network' && requestInfo.claudeEndpoint
+    && Date.now() - (requestInfo.startedAt ?? 0) >= (queueConfig.countTokensMaxWaitMs ?? 8000)) return false;
   // A PINNED request (a linked pool chose one specific account here) never holds:
   // the caller owns failover across its whole pool, so answer fast and let it pick
   // the next-best account instead of parking the request on one busy account.
   if (requestInfo.pinAccount != null) return false;
   if (cause === 'network' && !canQueueBufferedBody) return false;
+  // A body too large to replay across accounts may hold only for the ONE account that
+  // refused it: every other row is excluded from the wait and from the resumed send, so the
+  // limit on replaying a large body is kept and the request still waits instead of failing.
+  // If that account can never recover inside the window, the hold below declines as usual.
+  const holdExcluded = holdFor && !canRetryBufferedBody
+    ? new Set(accountManager.accounts.filter(a => a !== holdFor).map(a => a.index))
+    : null;
+  if (holdExcluded && holdExcluded.size >= accountManager.accounts.length) return false;
   // NETWORK SOAK, hard-bounded. A brief connectivity blip should not throw away a turn —
   // but an unbounded soak is worse than a fast error (it presents as a hang, which is the
   // failure mode the user explicitly fears). Bound the SUM of time actually HELD (never the
@@ -5132,7 +5572,9 @@ async function queueAndRetryInner(
   const countTokensMaxWaitMs = queueConfig.countTokensMaxWaitMs == null
     ? 8000
     : Math.max(0, Number(queueConfig.countTokensMaxWaitMs) || 0);
-  const retryPlan = accountManager.nextRetryForRequest?.(requestInfo, new Set()) || {
+  // A held large body may only return to the account that refused it: judge recovery on that
+  // account alone (an idle sibling is no recovery for a body that must not be replayed).
+  const retryPlan = accountManager.nextRetryForRequest?.(requestInfo, holdExcluded || new Set()) || {
     retryAfterMs: Infinity,
     cause: 'unavailable',
   };
@@ -5172,7 +5614,7 @@ async function queueAndRetryInner(
     nonStreamMaxWaitMs,
     streamHoldMaxMs,
     streamClientToleranceMs,
-    isCountTokens: Boolean(requestInfo.isCountTokens),
+    isCountTokens: Boolean(requestInfo.isCountTokens || requestInfo.claudeEndpoint),
     countTokensMaxWaitMs,
   });
 
@@ -5258,10 +5700,10 @@ async function queueAndRetryInner(
   console.log(`[alPool] ${reason}; queueing request for up to ${Math.ceil(remaining / 1000)}s (cause: ${cause}, retry: ${retryPlan.cause}${requestInfo.queueHoldChain ? ', hold-chain: reset beyond window' : ''})`);
   ensureQueueHeartbeat(res, requestInfo, queueConfig, accountManager);
 
-  requestInfo._service?.wait();
+  requestInfo._service?.wait({ network: cause === 'network' });
   let available;
   try {
-    available = await waitForAvailableRoute(req, res, accountManager, requestInfo, queueConfig, holdDeadline - Date.now());
+    available = await waitForAvailableRoute(req, res, accountManager, requestInfo, queueConfig, holdDeadline - Date.now(), holdExcluded);
   } finally {
     // Charge exactly the time this hold lasted, once — ended by a route, expiry or the client leaving.
     if (cause === 'network') requestInfo.networkHeldMs = (requestInfo.networkHeldMs ?? 0) + Math.max(0, Date.now() - holdStartedAt);
@@ -5285,7 +5727,7 @@ async function queueAndRetryInner(
   // re-holdability on a post-resume failover.
   return forwardRequest(
     req, res, body, accountManager, upstream, 0, hooks, reqId, ctx, logDir,
-    retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody, new Set(),
+    retryConfig, queueConfig, requestInfo, canRetryBufferedBody, canQueueBufferedBody, holdExcluded || new Set(),
   ).then(() => true);
 }
 
@@ -5398,7 +5840,9 @@ function finishQueuedStreamIfNeeded(res, requestInfo, message) {
   return true;
 }
 
-async function waitForAvailableRoute(req, res, accountManager, requestInfo, queueConfig, maxWaitMs) {
+async function waitForAvailableRoute(req, res, accountManager, requestInfo, queueConfig, maxWaitMs, excludedIndexes = new Set()) {
+  // A caller may pass null for "no exclusions"; the default above only covers undefined.
+  const skip = excludedIndexes || new Set();
   const startedAt = Date.now();
   const pollMs = Math.max(100, Number(queueConfig.pollMs) || 1000);
   let closed = false;
@@ -5410,7 +5854,7 @@ async function waitForAvailableRoute(req, res, accountManager, requestInfo, queu
     while (Date.now() - startedAt < maxWaitMs) {
       if (closed || res.destroyed) return false;
       if (
-        accountManager.hasAvailableRoute(requestInfo, new Set())
+        accountManager.hasAvailableRoute(requestInfo, skip)
         && accountManager.canAdmitQueuedRequest?.(requestInfo) !== false
       ) return true;
 
@@ -5433,7 +5877,7 @@ async function waitForAvailableRoute(req, res, accountManager, requestInfo, queu
       await sleep(Math.min(jittered, remaining));
     }
 
-    return accountManager.hasAvailableRoute(requestInfo, new Set())
+    return accountManager.hasAvailableRoute(requestInfo, skip)
       && accountManager.canAdmitQueuedRequest?.(requestInfo) !== false;
   } finally {
     if (closed || res.destroyed) {
@@ -5526,6 +5970,15 @@ function describeRequest(req, body) {
         .update('\u0000')
         .update(stable(json.messages[0] ?? ''))
         .digest('hex').slice(0, 16);
+      // A CONTINUED turn (2026-12-23) carries only the messages since the last reply, so
+      // messages[0] is new every time and the hash above names a chat nobody has seen: the
+      // turn was placed like a new chat, landed on an account without its thread, and was
+      // refused and resent in full. The reply it follows names its chat. An id this pool
+      // never saw (a restart) keeps the hash.
+      const intent = threadIntentOf(json);
+      info._threaded = isThreadedIntent(intent);
+      const chat = threadOwners.threadConversation(intent.previousMessageId);
+      if (chat) info.conversationHash = chat;
     }
     if (json.max_tokens && json.max_tokens > 16_000) weight += 1;
     if (json.thinking || json.effort) weight += 1;
@@ -5882,7 +6335,7 @@ function describeBodyShape(buf) {
 const threadOwners = new ThreadOwners();
 const THREAD_GATE_ENABLED = process.env.MAXPOOL_THREAD_GATE !== '0';
 
-function rewriteBodyForAccount(body, account, { identity = false } = {}) {
+function rewriteBodyForAccount(body, account, { identity = false, client = null } = {}) {
   const needsProviderSanitize = account.type === 'provider';
   // Identity first, on the RAW string: splicing only the metadata.user_id value keeps
   // every other byte identical (a parse→serialize round-trip corrupts >2^53 integers
@@ -5899,7 +6352,7 @@ function rewriteBodyForAccount(body, account, { identity = false } = {}) {
   try {
     const json = JSON.parse(body.toString());
     if (!json || typeof json !== 'object' || !json.model) return body;
-    if (account.model || account.modelMap) json.model = mappedModel(json.model, account);
+    if (account.model || account.modelMap) json.model = mappedModel(json.model, account, client);
     if (needsProviderSanitize) sanitizeBlocksForProvider(json);
     return Buffer.from(JSON.stringify(json));
   } catch {
@@ -5947,14 +6400,16 @@ const SERVED_MODEL_HEADER = 'x-maxpool-served-model';
 
 /** The model id this pool sends upstream for a provider row — the same mapping the body
  *  rewrite applies. Null when the row has no mapping (the client's name passes through). */
-function servedModelFor(account, requestedModel) {
+function servedModelFor(account, requestedModel, client) {
   if (account.model) return account.model;
-  if (account.modelMap && requestedModel) return mappedModel(requestedModel, account);
+  if (account.modelMap && requestedModel) return mappedModel(requestedModel, account, client);
   return null;
 }
 
-function mappedModel(originalModel, account) {
+function mappedModel(originalModel, account, client) {
   if (account.model) return account.model;
+  // Z Code names real GLM models; the map is for Claude names.
+  if (client === 'zcode' && account.provider === 'zai' && isGlmModel(originalModel)) return originalModel;
   const map = account.modelMap || {};
   const model = String(originalModel || '').toLowerCase();
   if (model.includes('haiku')) return map.haiku || map.default || originalModel;
@@ -6588,21 +7043,19 @@ function tapLinkUsage(chunk, requestInfo) {
 }
 
 /** Record a threaded reply's id against the account serving THIS attempt (armed at the
- *  gate). Id and account are stored together, so a retry that moves accounts after an
- *  earlier attempt captured an id can never pin that id to the wrong account. */
+ *  gate) and the chat it belongs to. Recorded as the id is read, not when the request ends:
+ *  the client sends its next turn as soon as it reads message_stop, which can be before the
+ *  upstream closes the stream. */
 function captureThreadReply(requestInfo, id) {
-  const sink = requestInfo?._threadSink;
-  if (!sink?.attemptAccount) return;
-  sink.replyId = id;
-  sink.account = sink.attemptAccount;
+  if (requestInfo?._threadAccount) threadOwners.noteThreadId(id, requestInfo._threadAccount, requestInfo.conversationHash);
 }
 
 function parseSSEEvent(event, accountIndex, accountManager, requestInfo = {}) {
-  const dataLine = event.split('\n').find(l => l.startsWith('data: '));
+  const dataLine = event.split('\n').find(l => l.startsWith('data:'));
   if (!dataLine) return;
 
   try {
-    const data = JSON.parse(dataLine.slice(6));
+    const data = JSON.parse(dataLine.slice(5));
     noteMessageEvent(requestInfo, data);
     // THREAD OWNERSHIP: message_start carries the reply's own id — the id the client
     // will continue from (previous_message_id). Capture it on the SERVING account so

@@ -143,7 +143,7 @@ export class ControlService {
       case 'set-routing-mode':
         return this._setRoutingMode(payload.mode);
       case 'set-preferred-account':
-        return this._setPreferredAccount(payload.name);
+        return this._setPreferredAccount(payload.name, payload.expiresAt ?? null);
       case 'set-provider-fallback':
         return this._setProviderFallback(payload.provider, payload.policy);
       case 'set-account-enabled':
@@ -208,16 +208,20 @@ export class ControlService {
 
   async _setRoutingMode(mode) {
     if (!ROUTING_MODES.has(mode)) throw new ControlError(`Invalid routing mode: ${mode}`);
-    await this.persistConfig(null, { scheduler: { routingMode: mode } });
+    await this.persistConfig(null, { scheduler: { routingMode: mode }, clearMoveTable: true });
     if (!this.am.setProviderRoutingMode(mode)) throw new ControlError(`Could not set routing mode: ${mode}`);
+    delete this.am.scheduler.moveTable;
     this.config.scheduler = { ...(this.config.scheduler || {}), routingMode: mode };
     delete this.config.scheduler.crossProviderFallbackPolicy;
+    delete this.config.scheduler.moveTable;
     return this._success(`Routing mode set to ${mode}`);
   }
 
-  async _setPreferredAccount(name) {
+  async _setPreferredAccount(name, expiresAt = null) {
     if (name == null || name === '') {
-      this.config.routing = { ...this.config.routing, mode: 'automatic', preferredAccount: null };
+      const routing = { ...this.config.routing, mode: 'automatic', preferredAccount: null };
+      delete routing.pinExpiresAt;
+      this.config.routing = routing;
       this.am.setRoutingMode('automatic');
       await this.persistConfig();
       return this._success('Automatic account selection enabled');
@@ -226,8 +230,11 @@ export class ControlService {
     if (account.type === 'provider' || !account.enabled) {
       throw new ControlError(`Claude account "${name}" must be enabled before it can be preferred.`);
     }
-    this.config.routing = { ...this.config.routing, mode: 'preferred', preferredAccount: account.name };
-    if (!this.am.setRoutingMode('preferred', account.name)) {
+    const routing = { ...this.config.routing, mode: 'preferred', preferredAccount: account.name };
+    if (expiresAt != null) routing.pinExpiresAt = expiresAt;
+    else delete routing.pinExpiresAt;
+    this.config.routing = routing;
+    if (!this.am.setRoutingMode('preferred', account.name, expiresAt ?? undefined)) {
       throw new ControlError(`Could not prefer account "${name}".`);
     }
     await this.persistConfig();
@@ -238,8 +245,15 @@ export class ControlService {
     if (!['zai', 'kimi'].includes(provider)) throw new ControlError(`Invalid provider: ${provider}`);
     if (!['never', 'when-exhausted', 'always'].includes(policy)) throw new ControlError(`Invalid provider fallback policy: ${policy}`);
     await this.persistConfig(null, { providers: { [provider]: { claudeFallback: policy } } });
-    if (!this.am.setClaudeFallbackForProvider?.(provider, policy)) {
-      throw new ControlError(`Could not set ${provider} fallback policy.`);
+    if (this.am.setClaudeFallbackForProvider) {
+      if (!this.am.setClaudeFallbackForProvider(provider, policy)) {
+        throw new ControlError(`Could not set ${provider} fallback policy.`);
+      }
+    } else {
+      const providers = { ...(this.am.scheduler.providers || {}) };
+      providers[provider] = { ...(providers[provider] || {}), claudeFallback: policy };
+      this.am.scheduler.providers = providers;
+      this.am._peakCache = null;
     }
     this.config.scheduler = { ...(this.config.scheduler || {}) };
     this.config.scheduler.providers = { ...(this.config.scheduler.providers || {}) };

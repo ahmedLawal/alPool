@@ -21,14 +21,17 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { RoutingServiceAnalytics } from './routing-service-analytics.js';
 import { RoutingCapacityAnalytics } from './routing-capacity-analytics.js';
-import { loadOrCreateConfig, loadConfig, saveConfig, atomicConfigUpdate, getConfigPath, loadState, saveState, getStatePath, getLogPath, readGeneration, flushConfigWrites, flushStateWrites, writeCapacityDrain, readCapacityDrains, acknowledgeCapacityDrains } from './config.js';
+import { applySettingsChange, loadOrCreateConfig, loadConfig, saveConfig, atomicConfigUpdate, getConfigPath, loadState, saveState, getStatePath, getLogPath, readGeneration, flushConfigWrites, flushStateWrites, writeCapacityDrain, readCapacityDrains, acknowledgeCapacityDrains } from './config.js';
 import { setEventLogPath, installConsoleMirror, setConsoleStdoutSuppressed, setConsoleNonBlocking, reassertConsoleNonBlocking, subscribeEventLog, appendEventLog, printFatal } from './event-log.js';
 import { codexPoolEndpoint, sendLoginToPool, planCliLogin, resolveUsablePools } from './cloud-login.js';
 import { fetchRemoteStatus } from './pool-link.js';
 import { SleepGuard } from './sleep-guard.js';
 import { controllingTerminalAlive, terminalOutputAlive } from './terminal-alive.js';
-import { AccountManager, combineEfficiency } from './account-manager.js';
+import { AccountManager, combineEfficiency, expectedCapacityProviders } from './account-manager.js';
+import { routingSettingsStatusLines } from './routing-settings.js';
 import { applyTerminalSave, perPersonSwitchOf, routingFromDisk, adoptCommittedSwitch, cleanLabel } from './per-person-routing.js';
+import { SHARING_POLICIES, SHARING_LABELS, SHARING_HINTS, sharingPolicyOf } from './account-sharing.js';
+import { sessionThresholdOf } from './move-table.js';
 import { sessionCapCommand } from './session-cap.js';
 import { cacheUsageLabel } from './usage-label.js';
 import { createProxyServer, REQUEST_IDLE_MAX_MS } from './server.js';
@@ -763,6 +766,7 @@ async function serverWorkerCommand() {
   accountManager.setRoutingMode(
     config.routing?.mode,
     config.routing?.preferredAccount,
+    config.routing?.pinExpiresAt,
   );
   // PER-PERSON SWITCH (owner 2026-12-10, SC 9): the switch as memory last took it from the
   // disk — at boot, at each disk sync, and when a TUI toggle's own save commits. It is what
@@ -792,17 +796,18 @@ async function serverWorkerCommand() {
   if (savedState?.quota) accountManager.restoreQuotaState(savedState.quota);
   accountManager.restoreSessionProviders(savedState?.sessionProviders);
   accountManager.restoreNativeCodexConversationOwners(savedState?.nativeCodexConversationOwners);
+  // Measured maxpool downtime = state-file last write → boot. A seamless reload
+  // worker's state was handed over live (no gap) → null skips the partial check.
+  // Measured now; the ledger itself is restored after every provider has loaded.
+  const capacityBootAt = Date.now();
+  let capacityDowntimeMs = null;
   if (savedState?.capacity) {
-    // Measured maxpool downtime = state-file last write → boot. A seamless reload
-    // worker's state was handed over live (no gap) → null skips the partial check.
-    let downtimeMs = null;
     try {
       if (!isReloadWorker) {
         const st = await stat(getStatePath());
-        downtimeMs = Date.now() - st.mtimeMs;
+        capacityDowntimeMs = capacityBootAt - st.mtimeMs;
       }
-    } catch { downtimeMs = null; }
-    accountManager.restoreCapacityState(savedState.capacity, Date.now(), downtimeMs);
+    } catch { capacityDowntimeMs = null; }
   }
   // Runtime fallback providers (glm-fallback/kimi-fallback) are created lazily from
   // `cc all` request headers, not config — so without restoring them here a restart
@@ -816,6 +821,8 @@ async function serverWorkerCommand() {
   if (savedState?.callerStats) accountManager.restoreCallerStats?.(savedState.callerStats);
   // Per-person assignments + last use (unreadable or missing = relearn from traffic).
   if (savedState?.perPerson) accountManager.restorePerPersonState?.(savedState.perPerson);
+  // Adaptive limits keep their absolute deadlines across restarts.
+  if (savedState?.limits) accountManager.restoreLimitState?.(savedState.limits);
 
   // ── config-sourced providers (GCP Secret Manager) ──────────────────────────
   // Provider keys (GLM, Kimi) defined in the config's `providers` section, each
@@ -848,6 +855,15 @@ async function serverWorkerCommand() {
     }
   }
 
+  // History saved before identity stamps is bound once to the account holding each
+  // name, so every source of accounts (config OAuth, runtime and config providers)
+  // must be loaded first. Nothing above reads or writes the ledger.
+  if (savedState?.capacity) {
+    // Configured or saved providers that did not load this boot keep their history
+    // waiting for a provider of the same kind instead of losing it to "unattributed".
+    accountManager.restoreCapacityState(savedState.capacity, capacityBootAt, capacityDowntimeMs,
+      { pending: expectedCapacityProviders(config.providers, savedState.runtimeProviders) });
+  }
   accountManager.restoreEfficiencyHours(savedState?.efficiencyHours);
   accountManager.restoreAccountCacheHours(savedState?.efficiencyHours);
 
@@ -937,6 +953,8 @@ async function serverWorkerCommand() {
           // PER-PERSON ROUTING: account assignments, last use and per-person use, so a
           // restart keeps who holds which account (SC 6). Same guarded payload.
           perPerson: accountManager.exportPerPersonState?.() || null,
+          // Adaptive per-account limits, recovery progress and trial backoff.
+          limits: accountManager.exportLimitState?.() || null,
           // Last-good remote identity maps — the boot-time single-writer guard reads
           // these (see restore above). Rides the same generation-guarded payload.
           poolIdentities: accountManager.exportPoolIdentities?.() || null,
@@ -1577,12 +1595,14 @@ async function serverWorkerCommand() {
 
   // Both clients save their specific changes against the current file.
   const persistLiveConfig = async (accountChange, settings) => {
-    let committed;
+    let committed = null;
     const changed = await atomicConfigUpdate(diskConfig => {
-      const result = applyTerminalSave(diskConfig, config, switchState, { accountChange, settings });
-      committed = result.committed;
+      const applied = applyTerminalSave(diskConfig, config, switchState, { accountChange, settings });
+      // A sharing-policy save can turn the switch on with it: the committed block then
+      // moves the applied switch exactly as a toggle's own save does.
+      committed = applied.committed ?? (settings?.perPerson ? diskConfig.routing?.perPerson ?? null : null);
       if (settings?.scheduler?.routingMode) delete diskConfig.scheduler.crossProviderFallbackPolicy;
-      return result.changed;
+      return applied.changed;
     });
     if (committed) adoptCommittedSwitch(config, committed, switchState);
     return changed;
@@ -1837,13 +1857,15 @@ async function serverWorkerCommand() {
     accountManager.routingService.restoreState(finalState?.routingService);
     accountManager.routingCapacity.restore(finalState?.routingCapacity);
     if (finalState?.capacity) {
-      accountManager.restoreCapacityState(finalState.capacity);
+      accountManager.restoreCapacityState(finalState.capacity, Date.now(), null,
+        { pending: expectedCapacityProviders(config.providers, finalState.runtimeProviders) });
       accountManager.restoreAccountCacheHours(finalState.efficiencyHours);
     }
     accountManager.restoreSessionProviders(finalState?.sessionProviders);
     accountManager.restoreNativeCodexConversationOwners(finalState?.nativeCodexConversationOwners);
     // The old worker's final assignments (it may have claimed accounts after our boot).
     if (finalState?.perPerson) accountManager.restorePerPersonState?.(finalState.perPerson);
+    if (finalState?.limits) accountManager.restoreLimitState?.(finalState.limits);
   };
 
   const becomePrimary = async ({ viaTakeover }) => {
@@ -2556,7 +2578,8 @@ async function statusCommand() {
       : 'automatic load balancing';
     console.log(`Routing:        ${routing}`);
     console.log(`Last selected:  ${data.currentAccount}`);
-    console.log(`Switch at:      ${(data.switchThreshold * 100).toFixed(0)}% usage\n`);
+    for (const line of routingSettingsStatusLines(data)) console.log(line);
+    console.log('');
     if (data.upstreamThrottle?.active || data.upstreamThrottle?.queued) {
       const state = data.upstreamThrottle.active
         ? data.upstreamThrottle.probeInFlight
@@ -2677,27 +2700,31 @@ async function fetchLocalStatus(config) {
  *  and running state, and each linked team pool's as it reports it. */
 async function perPersonCommand() {
   const arg = String(args[1] || 'status').toLowerCase();
-  if (!['on', 'off', 'status'].includes(arg)) {
-    console.error('Usage: alpool per-person [on|off]');
+  const policy = SHARING_POLICIES.includes(arg) ? arg : null;
+  const setsPolicy = policy != null || arg === 'none';   // none: back to the rules without a policy
+  if (!['on', 'off', 'status'].includes(arg) && !setsPolicy) {
+    console.error(`Usage: alpool per-person [on|off] or alpool per-person <${SHARING_POLICIES.join('|')}|none>`);
     process.exitCode = 1;
     return;
   }
   if (arg !== 'status') {
-    const enabled = arg === 'on';
-    await atomicConfigUpdate(disk => {
-      const routing = disk.routing && typeof disk.routing === 'object' && !Array.isArray(disk.routing) ? disk.routing : {};
-      const block = routing.perPerson && typeof routing.perPerson === 'object' && !Array.isArray(routing.perPerson) ? routing.perPerson : {};
-      disk.routing = { ...routing, perPerson: { ...block, enabled } };
-    });
+    // A policy also turns per-person routing on (Balance is the "no preference" policy).
+    const fields = policy ? { policy, enabled: true } : setsPolicy ? { policy: null } : { enabled: arg === 'on' };
+    await atomicConfigUpdate(disk => applySettingsChange(disk, { perPerson: fields }));
   }
   const config = await loadOrCreateConfig();
   const saved = perPersonSwitchOf(config.routing?.perPerson);
   console.log(`Saved:         Per-person routing ${saved ? 'on' : 'off'}`);
+  const savedPolicy = sharingPolicyOf(config.routing?.perPerson);
+  if (setsPolicy && !policy) console.log('Sharing:       No policy');
+  if (savedPolicy) console.log(`Sharing:       ${SHARING_LABELS[savedPolicy]} — ${SHARING_HINTS[savedPolicy]}`);
   // The running pool reads the config at its next sync; wait one interval and a margin.
   const waitMs = arg === 'status' ? 0 : (config.sync?.accountsIntervalMs ?? 15_000) + 5_000;
   const deadline = Date.now() + waitMs;
   let live = await fetchLocalStatus(config);
-  while (live.ok && live.data?.perPerson?.enabled !== saved && typeof live.data?.perPerson?.enabled === 'boolean' && Date.now() < deadline) {
+  const runningPolicy = d => d?.perPerson?.settings?.policy ?? null;
+  while (live.ok && (live.data?.perPerson?.enabled !== saved || (setsPolicy && runningPolicy(live.data) !== policy))
+    && typeof live.data?.perPerson?.enabled === 'boolean' && Date.now() < deadline) {
     await new Promise(r => setTimeout(r, 250));
     live = await fetchLocalStatus(config);
   }
@@ -2711,6 +2738,10 @@ async function perPersonCommand() {
   } else {
     console.log(`Running pool:  Per-person routing ${running ? 'on' : 'off'}${running === saved ? '' : ' (not applied yet)'}`);
     if (running !== saved && arg !== 'status') process.exitCode = 1;
+    if (setsPolicy && runningPolicy(live.data) !== policy) {
+      console.log('Running pool:  sharing policy not applied yet');
+      process.exitCode = 1;
+    }
   }
   for (const p of live.data?.pools || []) {
     const st = typeof p.perPerson?.enabled === 'boolean' ? `Per-person routing ${p.perPerson.enabled ? 'on' : 'off'}` : 'not reported';
@@ -2726,6 +2757,7 @@ function perPersonSummaryLines(data) {
   const out = [];
   if (pp && typeof pp === 'object' && typeof pp.enabled === 'boolean') {
     out.push(`Per-person routing ${pp.enabled ? 'on' : 'off'}`);
+    if (SHARING_POLICIES.includes(pp.policy)) out.push(`  Sharing:      ${SHARING_LABELS[pp.policy]} — ${SHARING_HINTS[pp.policy]}`);
     const w = pp.last7d;
     if (w && typeof w === 'object') {
       const n = (k) => Number(w[k]) || 0;
@@ -2999,7 +3031,9 @@ Commands:
   run [-- args...]    Run Claude Code through the proxy
   status              Show proxy & account status (live)
   app-connection      Print native app connection JSON
-  per-person [on|off] Show or set per-person routing for this machine's pool (on a team pool's host: for the whole team)
+  per-person [on|off|fixed|exclusive|last-resort|balance|none]
+                      Show or set per-person routing and how accounts are shared, for this machine's pool
+                      (on a team pool's host: for the whole team)
   accounts            List configured accounts
   remove <name>       Remove an account
   rename <name|#> <new>  Rename an account (by name or list number)
@@ -3075,7 +3109,7 @@ async function syncAccountsFromDisk(diskConfig, memConfig, accountManager, switc
     // including their removal, whatever else this entry carries.
     if (memIdx >= 0) {
       const mem = memConfig.accounts[memIdx];
-      for (const key of ['assignedTo', 'exclusive']) {
+      for (const key of ['assignedTo', 'exclusive', 'locked']) {
         if (diskAcct[key] === undefined) delete mem[key]; else mem[key] = diskAcct[key];
       }
     }
@@ -3146,6 +3180,13 @@ async function syncAccountsFromDisk(diskConfig, memConfig, accountManager, switc
       mgr.capRampStart = dRamp;
       console.log(`[alPool] Usage cap for "${mgr.name}" ${diskCap ? `set to ${Math.round(diskCap * 100)}% (${diskMode})` : 'removed'} from config`);
     }
+    // The account's own 5-hour pause point (design 2.1), applied live like the cap: without
+    // this a threshold set in the terminal would wait for a restart. Null = the pool's own.
+    const diskThreshold = sessionThresholdOf(diskAcct);
+    if ((mgr.sessionThreshold ?? null) !== (diskThreshold ?? null)) {
+      mgr.sessionThreshold = diskThreshold ?? null;
+      console.log(`[Maxpool] 5-hour pause point for "${mgr.name}" ${diskThreshold ? `set to ${Math.round(diskThreshold * 100)}%` : 'back to the pool default'} from config`);
+    }
     if (freshCred.accessToken) freshCred = oauthTokensForDiskSync(mgr, freshCred);
     if (!mgr.accountUuid && diskAcct.accountUuid && freshCred.accessToken === mgr.credential
       && freshCred.refreshToken === mgr.refreshToken) mgr.accountUuid = diskAcct.accountUuid;
@@ -3167,18 +3208,20 @@ async function syncAccountsFromDisk(diskConfig, memConfig, accountManager, switc
       if (mgr.status === 'error') mgr.status = 'active';
       console.log(`[alPool] Updated provider token for "${mgr.name}"`);
     }
+    accountManager.bindWaitingCapacityName(mgr.name);
   }
   // The terminal reads private registry paths from memory, not from link status.
   if (diskConfig.ui?.subscriptionRegistries !== undefined || memConfig.ui?.subscriptionRegistries !== undefined) {
     memConfig.ui = { ...memConfig.ui, subscriptionRegistries: diskConfig.ui?.subscriptionRegistries };
   }
-  // routing.perPerson follows the disk, presence and absence alike (routingFromDisk): a
-  // hand edit, or the block's removal, applies within one sync, no restart — except while a
-  // TUI toggle is still on its way to disk.
+  // routing.perPerson and routing.limits follow the disk, presence and absence alike
+  // (routingFromDisk): a hand edit, or the block's removal, applies within one sync, no
+  // restart — except a per-person toggle still on its way to disk.
   memConfig.routing = routingFromDisk(diskConfig.routing, memConfig.routing, switchState);
   const preferredApplied = accountManager.setRoutingMode(
     memConfig.routing.mode,
     memConfig.routing.preferredAccount,
+    memConfig.routing.pinExpiresAt,
   );
   if (memConfig.routing.mode === 'preferred' && !preferredApplied) {
     memConfig.routing = { ...memConfig.routing, mode: 'automatic', preferredAccount: null };

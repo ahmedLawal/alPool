@@ -9,6 +9,8 @@ import { performance } from 'node:perf_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
 import { InvalidCapacityDrain, parseCapacityDrain } from './capacity-drain.js';
 import { SCHEMA_VERSION as CAPACITY_SCHEMA_VERSION } from './capacity-ledger.js';
+import { MOVE_TABLE_VERSION, newInstallMoveTable, readMoveTable } from './move-table.js';
+import { validAccountOrder } from './account-order.js';
 
 export function getConfigPath() {
   if (process.env.MAXPOOL_CONFIG) return process.env.MAXPOOL_CONFIG;
@@ -117,27 +119,22 @@ export function createDefaultConfig() {
       weeklyExhaustedThreshold: 1,
       // Cross-PROVIDER fallback policy for 'cc all' (profile=all): whether a session
       // may be served by a provider family other than its home (Claude → GLM/Kimi).
-      //   'never'         — (DEFAULT) a Claude Code session stays on Anthropic; no
-      //                     GLM/Kimi fallback. Routing Claude→providers proved unreliable
-      //                     (the coding legs 403/429 + ignore the model id), so it's OFF
-      //                     by default — re-enable here or via the TUI 'f' key.
-      //   'when-exhausted'— home family preferred; a Claude session falls to GLM/Kimi
-      //                     only once all Claude accounts are unavailable.
-      //   'always'        — providers peer with Claude for a Claude/unknown session.
-      // A GLM/Kimi-origin session NEVER routes to Anthropic under ANY policy — that
-      // direction 400s on the non-`srvtoolu_` tool-use id and is unfixable. Toggle
-      // live in the TUI (Routing sub-mode, 'f' key).
+      //   'never'         — a Claude chat waits for Claude.
+      //   'when-exhausted'— it goes to the provider once Claude accounts are unavailable.
+      //   'always'        — providers peer with Claude.
+      // Set per provider below or on the routing screen; this legacy key is only what an
+      // unset provider inherits, and for GLM an inherited 'never' reads as
+      // 'when-exhausted' (move-table.js, unsetFallback): GLM is in the default account order.
+      // Every provider can continue a chat another one started. Maxpool repairs what
+      // Anthropic would refuse in a GLM/Kimi reply (thinking blocks, server-tool ids).
       crossProviderFallbackPolicy: 'never',
       // The OTHER cross direction (independent of the policy above): may a provider-origin
       // (GLM/Kimi) session cross to the OTHER provider (GLM↔Kimi)? Default ON — reliable,
       // both legs accept each other's ids. Only has effect under policy:'never'.
       providerCrossFallback: true,
-      // Per-provider Claude→provider control (TUI routing: g = GLM, k = Kimi). Same values
-      // as the policy above; unset inherits it. Default 'never' — a Claude session that
-      // finishes on a provider comes back with thinking blocks Anthropic rejects (alPool
-      // repairs that automatically, but a provider server-tool call is unrepairable).
-      // Left EMPTY: an unset provider inherits the policy above, so off-by-default holds
-      // without shadowing it. The TUI writes an entry here only when you steer one
+      // Per-provider Claude→provider control (the routing screen's table). Same values as
+      // the policy above.
+      // Left EMPTY: an unset provider inherits the policy above. The TUI writes an entry here only when you steer one
       // provider differently from the other.
       // Peak-hour governance defaults (2026-08-18). Fresh installs get the block ON
       // DISK; existing installs inherit it at load (see the migration in loadConfig).
@@ -248,7 +245,14 @@ export async function loadConfig(path = getConfigPath()) {
 export async function loadOrCreateConfig() {
   let config = await loadConfig();
   if (!config) {
+    // NEW INSTALLS ONLY (design 10.1): the config file did not exist, so this is the one
+    // place the approved default table is written. An install that existed before this
+    // release has no file change here and never gets the table backfilled: its unset g and
+    // k keep inheriting Never. createDefaultConfig() alone is NOT the new-install signal —
+    // it also backs atomicConfigUpdate's missing-file fallback and loadConfig's backfill.
     config = createDefaultConfig();
+    config.scheduler.moveTable = newInstallMoveTable();
+    config.scheduler.moveTableDefaults = MOVE_TABLE_VERSION;
     await saveConfig(config);
     console.log(`Created config at ${getConfigPath()}`);
   }
@@ -362,21 +366,37 @@ export async function acknowledgeCapacityDrains(ledger, ids, statePath = getStat
  * Every other value stays as the disk has it, so a save never undoes a change made
  * elsewhere (a hand edit, another terminal) to a setting this action did not touch.
  */
-export function applySettingsChange(diskConfig, { scheduler, providers, top, ui } = {}) {
+export function applySettingsChange(diskConfig, { scheduler, providers, top, ui, clearMoveTable, perPerson } = {}) {
   // Every current terminal field is a scalar. An undefined value would silently
   // remove the saved key when serialized, so reject it before mutating anything.
-  for (const fields of [scheduler, top, ui, ...Object.values(providers || {})]) {
+  for (const fields of [scheduler, top, ui, perPerson, ...Object.values(providers || {})]) {
     if (fields && Object.values(fields).includes(undefined)) throw new TypeError('Missing setting value');
   }
-  if (scheduler || providers) {
+  // The move-over table (design 3.4, 8.2). `clearMoveTable: true` is the undo: it removes
+  // the saved table and nothing else, so the mode and the keys g, k, o the first edit left
+  // untouched are the router's again. A saved table must be one the router will accept:
+  // an unreadable table would be ignored on load and the edit silently lost.
+  if (clearMoveTable !== undefined && clearMoveTable !== true) throw new TypeError('clearMoveTable must be true');
+  if (clearMoveTable && scheduler && Object.hasOwn(scheduler, 'moveTable')) throw new TypeError('A save cannot both set and clear the move-over table');
+  if (scheduler && Object.hasOwn(scheduler, 'moveTable') && !readMoveTable(scheduler)) throw new TypeError('Not a complete move-over table');
+  if (scheduler && Object.hasOwn(scheduler, 'accountOrder') && !validAccountOrder(scheduler.accountOrder)) throw new TypeError('Not a complete account order');
+  if (scheduler || providers || clearMoveTable) {
     const next = { ...diskConfig.scheduler, ...scheduler };
     for (const [key, fields] of Object.entries(providers || {})) {
       next.providers = { ...next.providers, [key]: { ...next.providers?.[key], ...fields } };
     }
+    if (clearMoveTable) delete next.moveTable;
     diskConfig.scheduler = next;
   }
   for (const [key, value] of Object.entries(top || {})) diskConfig[key] = value;
   if (ui) diskConfig.ui = { ...diskConfig.ui, ...ui };
+  // routing.perPerson fields the terminal names (the sharing policy, the switch), merged
+  // into the block as it is: every other per-person setting stays as written.
+  if (perPerson) {
+    const routing = diskConfig.routing && typeof diskConfig.routing === 'object' && !Array.isArray(diskConfig.routing) ? diskConfig.routing : {};
+    const block = routing.perPerson && typeof routing.perPerson === 'object' && !Array.isArray(routing.perPerson) ? routing.perPerson : {};
+    diskConfig.routing = { ...routing, perPerson: { ...block, ...perPerson } };
+  }
   return diskConfig;
 }
 

@@ -26,7 +26,7 @@ If you want certainty, ask Anthropic support directly, or use **API-key accounts
 - **Quota-aware routing** — avoids accounts when session (5h) or weekly (7d) quota reaches the configured threshold (default 90%)
 - **Session affinity** — optional session headers keep one Claude Code session on the same account until that account becomes unavailable
 - **Fast failover on 429/overload** — parks the affected account and retries another account before response bytes are sent
-- **Provider fallback profile** — optional `all` profile can use Claude accounts first, then GLM, then Kimi via local custom headers
+- **Account order** — each user decides which accounts are used first; by default local accounts before cloud ones, and in each place Claude, ChatGPT, GLM, Kimi
 - **Provider telemetry** — GLM/Kimi rows show active requests, completed/failed counts, last status/latency, and standard rate-limit headers when providers return them
 - **Rolling load view** — each row shows current in-flight load plus request counts/average latency over the last 15 minutes and 1 hour
 - **Interactive TUI** — real-time dashboard with color-coded quota bars, reset countdowns, activity log, and keyboard controls
@@ -171,7 +171,7 @@ The cleanest way to use alPool day-to-day: **keep your normal `claude` login unt
 Why this approach:
 
 - **Your normal `claude` stays separate.** alPool keeps its own account tokens in its config; your everyday Claude Code login (in the OS keychain) is never touched. Use `ccal` when you want the pool, `claude` when you don't.
-- **Session affinity.** The `x-maxpool-session` header pins each terminal to one account (with automatic failover), so a single task doesn't bounce between accounts mid-stream.
+- **Session affinity.** The `x-maxpool-session` header pins each terminal to one account (with automatic failover), so a single task doesn't bounce between accounts mid-stream. A client that sends no header is kept by its chat instead: each chat prefers the account that served it last.
 - **No key needed locally.** The proxy listens on `127.0.0.1` and accepts local clients without an API key, so the alias stays short.
 - **Composes with your other aliases.** If you already use aliases for other providers (GLM, Kimi, …), `ccal` slots right in alongside them.
 
@@ -289,7 +289,29 @@ Routing modes:
 
 Routing changes do not move requests already in flight.
 
-**Per-person routing** (team pools with `proxy.clients`). Each account belongs to at most one teammate per provider family, learned from use. A new chat goes to the person's own account when it has room, otherwise to an unassigned account (which becomes theirs), otherwise to a teammate's account at once — never a wait. A chat that had to use a teammate's account stays there and moves back once, at its next turn after the person's own account has room. Running chats are never moved for this. `e` on the routing screen (`m`) turns it off and on for that pool; off is the routing from before this setting existed. On a Mac linked to a team pool, `e` changes only the Mac's own switch: the team pool keeps its own, which the Mac shows on the routing screen (`Team pool <name>: on`). The team pool's switch is set on the machine that serves it, with `maxpool per-person on` or `maxpool per-person off` (no restart; the running pool applies it at its next config read, and the command waits for that). `maxpool per-person` shows the saved and running state. Each served request is logged as `[Maxpool] served person=<name> account=<account> …`; a name with spaces, `=`, quotes or control characters is printed as a JSON string, so every field reads back exactly. `maxpool status` shows the switch, the last 7 days' borrowed turns, each account's assignment and who it served lately. An `assignedTo` must be a `proxy.clients` name exactly (`Alice` is not `alice`): one that names no client is reported in the log and in `maxpool status` as "owner not found", and an exclusive account with such an owner serves nobody until the name is corrected.
+**Account order.** A new chat gets the first account with room on your own list. Unless you change it, that is every local account and then every cloud one, and in each place Claude, ChatGPT, GLM, Kimi. `s` on the routing screen (`m`) edits it: Enter on the first line chooses what comes first (local, cloud, or no preference), Enter on a provider moves it up one, `r` brings the default back. It is saved in this pool's config only, as `scheduler.accountOrder`, so everyone who runs MaxPool has their own.
+
+- An account at its in-flight limit, its pause point or its usage cap has no room; the next one on the list takes the chat.
+- A chat under way stays on its account while that account can take it. The order decides again when it cannot.
+- **Balance all** ignores the provider order, and **Prefer Claude / GLM / Kimi** puts that provider first. Local and cloud keep their order in every mode.
+- The table on the routing screen still decides where a chat may go at all. **Never** bars a provider wherever the order puts it. **When out** is about a chat under way: a new one starts on the first account in the order, so with GLM above Claude new Claude Code chats start on GLM. It looks at the chat's own provider in the place the order reaches first: with local accounts first, a Claude chat goes to a local GLM account once the local Claude accounts are out, even if a cloud Claude account has room.
+- A provider in its peak hours goes behind every other account.
+- **The app that asks changes the provider list, not local against cloud.** Claude Code and any other client follow your list.
+  - **Codex** uses ChatGPT accounts only: a new chat takes a local account, and the first linked pool by name when no local one can. It stays where it started.
+  - **Z Code** gets GLM first, then the rest of your list with Claude last; the same screen gives it a list of its own, used in every routing mode. MaxPool knows Z Code by the headers it sends, so it needs no profile header. A GLM account gets the GLM model Z Code named, and such a request never goes to Claude, which has no such model. Kimi still needs Claude → Kimi set to When out or Anytime. Claude is last because [Anthropic](https://code.claude.com/docs/en/legal-and-compliance) means subscription accounts for its own apps.
+- Only accounts the request may use are considered: a session without `x-maxpool-profile: all` does not use GLM or Kimi, unless it comes from Z Code.
+- Claude chats use GLM unless you set Claude → GLM to Never. Kimi needs Claude → Kimi set to When out or Anytime, except on an install created since v1.24.157, where it already is.
+
+**Account sharing** (team pools with `proxy.clients`). `x` on the routing screen (`m`) lists how the pool can share its accounts between people; Enter sets one. On the serving machine, `maxpool per-person <policy>` does the same:
+
+- **Fixed assignments** (`fixed`): each person keeps a share of the accounts, re-sized at most daily from use. Nobody runs on another person's account, even an idle one. The shares never add up to more than the accounts there are, so with more people than accounts of a provider, those who use it least have none there. Kimi accounts have no shares and stay open to everyone; assign one by hand to reserve it.
+- **One person at a time** (`exclusive`): an idle account goes to whoever needs it, at once. An account never serves two people at the same time: with no idle account the request waits, as it does when every account is at its limit, until one frees up.
+- **Share as last resort** (`last-resort`): as above, but when no account of any allowed provider can take the request without overlap, it runs beside another person's work on an account with room. The next request checks again, so the overlap ends as soon as an account frees up. Nothing waits for this. A Mac linked to a team pool with this policy on both sides first tries its own accounts and the team pool's other providers before the team pool overlaps.
+- **Balance across everyone** (`balance`): no per-person preference.
+
+A pool with no policy keeps the per-person rules below; `No policy` on the same list, or `maxpool per-person none`, goes back to them. Separately, `o` on the accounts screen (`a`) assigns one account to one person (a `proxy.clients` name) for good, or back to automatic with a blank answer: that person alone uses it in every policy and with none chosen, switch on or off, in every provider family; it is never moved to anyone else. Reassigning it takes effect at once: a request of the previous owner already running on it still completes, and their next request waits for another account. When someone leaves, reassign their accounts the same way; until then an account assigned to a name that is no longer a client serves nobody. A cloud account is assigned on the team pool's host. Who is working on an account is known per running pool process: during an update's hand-over (seconds to a minute), work still finishing on the old process is not seen by the new one.
+
+**Per-person routing** (team pools with `proxy.clients`). Each account belongs to at most one teammate per provider family, learned from use. A new chat goes to the person's own account when it has room, otherwise to an unassigned account (which becomes theirs), otherwise to a teammate's account at once — never a wait. A chat that had to use a teammate's account stays there and moves back once, at its next turn after the person's own account has room. Running chats are never moved for this. `e` on the routing screen (`m`) turns it off and on for that pool; off is the routing from before this setting existed. On a Mac linked to a team pool, `e` changes only the Mac's own switch: the team pool keeps its own, which the Mac names in its header while it is off (`Per-person routing off (team pool)`) and in the log line each time `e` is pressed. The team pool's switch is set on the machine that serves it, with `maxpool per-person on` or `maxpool per-person off` (no restart; the running pool applies it at its next config read, and the command waits for that). `maxpool per-person` shows the saved and running state. Each served request is logged as `[Maxpool] served person=<name> account=<account> …`; a name with spaces, `=`, quotes or control characters is printed as a JSON string, so every field reads back exactly. `maxpool status` shows the switch, the last 7 days' borrowed turns, each account's assignment and who it served lately. An `assignedTo` must be a `proxy.clients` name exactly (`Alice` is not `alice`): one that names no client is reported in the log and in `maxpool status` as "owner not found", and an exclusive account with such an owner serves nobody until the name is corrected.
 
 On a wide enough terminal the accounts table adds **Assigned to** (the person the account belongs to, with `only` when routing keeps everyone else off it), **Used by** (the people it served in the last 10 minutes, with `(borrowed)` after anyone who is not the assigned person), **Next renewal** and **Next charge**, read from the private subscription details above: a live z.ai probe for GLM, the registry file for Claude and ChatGPT. The columns take their room from the quota bars, which shrink to their narrowest before a column is dropped (Next charge goes first, Assigned to last); with a session reading Assigned to shows from about 118 columns and all four from about 187, and an 80-column terminal is unchanged. A `needs login` note after the bars keeps its room. A renewal date that has already passed reads `stale`, and a price shows only beside a known renewal date. If every plan has auto-renew off and a known end date, the row shows `Ends YYYY-MM-DD` and `No charge`. The latest end date wins and reads `Ended` after that day (UTC). A dated renewal takes precedence. Unknowns show `–`, never a default price. On a Mac, cloud rows show the cloud's assignment (`–` from an older cloud). Narrower terminals are unchanged, and the header reads `Per-person routing off` while the switch is off.
 
@@ -310,16 +332,14 @@ claude
 
 The proxy also understands an optional internal header profile:
 
-- default/absent `x-maxpool-profile`: Claude accounts only
-- `x-maxpool-profile: all`: Claude accounts first, then lower-priority provider fallbacks
+- default/absent `x-maxpool-profile`: Claude accounts only (a Z Code request counts as `all`)
+- `x-maxpool-profile: all`: every provider, in the account order
 
 Provider fallback credentials can be supplied per Claude Code process with `ANTHROPIC_CUSTOM_HEADERS`. alPool strips all `x-maxpool-*` headers before forwarding upstream.
 
-`x-maxpool-session: <id>` enables session affinity. With this header, the first request for a Claude Code process is routed by the adaptive load balancer, then later requests from the same process keep using that home account while it remains available. If the home account is rate-limited, exhausted, in cooldown, or removed, the session temporarily uses another eligible route. When the home account becomes available again, the session returns to it. For the `all` profile, a Claude session that had to spill onto GLM/Kimi moves back to Claude once a Claude account frees up — **as long as it produced no provider-format tool calls while there**.
+`x-maxpool-session: <id>` enables session affinity. With this header, the first request for a Claude Code process is routed by the adaptive load balancer, then later requests from the same process keep using that home account while it remains available. If the home account is rate-limited, exhausted, in cooldown, or removed, the session temporarily uses another eligible route. When the home account becomes available again, the session returns to it, except for a chat whose cache is still warm on another provider or on the other side of the local/cloud line. A new chat of the terminal goes to a better place on the account order when one has room. For the `all` profile, a Claude session that had to go to GLM/Kimi stays there while its cache is warm (an hour after its last turn), then goes back to Claude.
 
-**Cross-provider fallback + compatibility (`all` profile).** Claude, GLM (z.ai), and Kimi (Moonshot) interoperate for ordinary sessions — a regular tool-use id (`call_`/`tool_`) passes Anthropic's loose validation, so a Kimi or GLM session that used no server tools runs on Claude (its *thinking* blocks are rejected, but alPool strips them automatically — see self-heal below) and a Claude session spills onto GLM/Kimi when Claude is unavailable. `scheduler.crossProviderFallbackPolicy` controls it, cyclable live in the TUI Routing menu (`m` → `f`): `never` (default) = **Claude sessions never spill onto a provider** (note: this governs the Claude→provider direction only — it is NOT a same-family pin), `when-exhausted` = cross only once the home family is exhausted, `always` = providers peer with Claude.
-
-The one hard incompatibility alPool guards is a **`server_tool_use` id** that isn't `srvtoolu_` — Anthropic 400s that on replay (e.g. a `cc glm` session that used a server tool, resumed under `cc all`). alPool predicts that case ahead (pins the session to GLM/Kimi) and, for anything it can't predict (a rejected thinking signature), **self-heals**: the 400 is pre-stream, so alPool latches the session provider-only and transparently retries on GLM/Kimi — the client never sees the error. (Note: Claude Code may warn a resumed `glm-*` model "could not be restored" and fall back to `claude-opus-4-8`; that's a client-side message — routing is unaffected.)
+**Changing provider in the middle of a chat (`all` profile).** Every provider can continue a chat that another one started. alPool repairs the parts of a GLM or Kimi reply that Anthropic would refuse (thinking blocks, server-tool ids) before it sends the chat to Claude; if Anthropic still refuses, that chat goes on with a provider account and the client sees no error. When Claude Code sends only its newest messages and the account that got them has no earlier part, alPool asks once for the whole chat and Claude Code sends it at once. `scheduler.crossProviderFallbackPolicy` is the older setting for Claude chats: `never`, `when-exhausted` (only once Claude is out) or `always`. It applies to a provider with no setting of its own, except that an inherited `never` reads as `when-exhausted` for GLM. A cell edited on the routing screen (`m`) overrides it. (Claude Code may warn that a resumed `glm-*` model "could not be restored"; that message is the client's and does not change routing.)
 
 Provider rows do not use Claude Max session/week bars unless the provider returns compatible quota headers. For GLM/Kimi, alPool always tracks operational telemetry (`Act`, `OK`, `Fail`, `Last`) and also parses common `x-ratelimit-*` / `ratelimit-*` headers if present.
 
@@ -363,8 +383,11 @@ shows the serving model and effort. An omitted effort uses the model default.
 
 **Session routing.** A session that starts on Codex follows the same
 fallback rules as Claude, GLM and Kimi sessions: when no Codex account can
-serve it, another eligible provider can. In the Routing menu, press **o**
-to keep ChatGPT sessions on ChatGPT instead. Set `scheduler.sessionRouting` to
+serve it, another eligible provider can. To keep ChatGPT sessions on ChatGPT
+instead, open the routing screen (**m**), press **o** to move the cursor to the
+ChatGPT row of the table, and set that row's cells to Never. On a Mac linked to a cloud pool
+this covers the Mac's own accounts; cloud accounts follow the cloud's edited table, else the
+Mac's `sessionRouting`. Set `scheduler.sessionRouting` to
 `same-provider` or `cross-provider` for a pool-wide default, or override that
 default in `scheduler.providers.<name>.sessionRouting`. Provider names are
 `claude`, `zai`, `kimi`, and `codex`. Cross-provider routing still checks
@@ -477,7 +500,7 @@ Idle Claude Code sessions are not tied to the server process. If the server is r
 alpool accounts          # List accounts with subscription tier and token status
 alpool accounts -v       # Also show token expiry times
 alpool status            # Show live proxy status (requires running server)
-alpool per-person [on|off]  # Show or set per-person routing for this machine's pool
+alpool per-person [on|off|fixed|exclusive|last-resort|balance|none]  # Show or set per-person routing and account sharing for this machine's pool
 alpool remove <name>     # Remove an account
 alpool rename <name|#> <new>  # Rename an account (by name or list number)
 alpool api <path>        # Call an API endpoint with account credentials
@@ -650,6 +673,8 @@ TEAMCLAUDE_CONFIG=./my-config.json alpool server
 | `queue.pollMs` | How often queued requests check for a recovered account/provider |
 | `queue.heartbeatMs` | SSE heartbeat interval for queued streaming requests; defaults to 10s so Claude Code keeps the queued connection alive |
 | `shutdown.drainTimeoutMs` | Maximum time quit/Ctrl-C waits for active requests before exiting |
+| `routing.perPerson.policy` | How a team pool shares its automatic accounts: `fixed`, `exclusive`, `last-resort` or `balance` (see Account sharing). Unset keeps the per-person rules. Set with `x` on the routing screen or `maxpool per-person <policy>` |
+| `accounts[].assignedTo` with `exclusive: true` | Assigns that account to one person for good, in every sharing policy. Set with `o` on the accounts screen |
 | `routing.perPerson.enabled` | Per-person routing on a team pool (one with `proxy.clients`): each teammate's new chats go to that person's own accounts while they have room. Defaults to `true`; `false` is the routing from before this setting existed. Toggle with `e` on the routing screen, or `maxpool per-person on\|off` on the serving machine |
 | `routing.perPerson.retentionDays` | Days an account stays a person's after their last use; defaults to `7` |
 | `routing.perPerson.resizeHours` | How often each person's share of accounts is re-sized from the last 7 days' use; defaults to `24` |
@@ -665,6 +690,7 @@ Weekly Claude quota is treated as long-horizon budget, not the same as the 5-hou
 - `soft`: remains available, but new sessions prefer cooler accounts.
 - `reserve`: existing sticky sessions can continue; new sessions use other Claude accounts when possible.
 - `critical`: avoided unless no healthier eligible route exists. This can be raw weekly usage or reset-aware pace pressure.
+  A GLM (z.ai) account with a weekly limit skips this step: it stays in `reserve` until 100%, so the last few percent are used before the reset.
 - `exhausted`: unavailable until weekly reset or upstream recovery.
 
 For a fully exhausted Claude account whose last successful inventory check showed no resets available, MaxPool checks once a day. It also checks sooner on any of these:
@@ -691,7 +717,7 @@ The weekly usage bar shows raw upstream utilization and reset timing. Reset-awar
 8. Anthropic's server-side 429 and 529 responses first fail over across every eligible Claude account; only a request-wide set of matching failures with no concurrent Claude success promotes to the shared circuit breaker. One real request probes recovery after `retry-after`, then queued work resumes automatically
 9. Queued streaming requests receive SSE heartbeats, preventing Claude Code's client timeout from abandoning temporary waits
 10. Transient network errors (connection reset, timeout) fail over before the stream starts; if every eligible route has a network failure, the proxy returns `503 connection_unavailable` instead of a quota error
-11. In the `all` profile only, if all Claude accounts are unavailable, provider fallbacks are tried by priority: GLM before Kimi
+11. Accounts are tried in the account order, among those the request may use: by default local before cloud, and in each place Claude, ChatGPT, GLM, Kimi
 12. If all eligible accounts/providers are temporarily unavailable for a temporary reason (5h/session limit, provider cooldown, short 429), the proxy queues the request and retries when one recovers
 13. Repeated upstream 5xx/overload failures use the shorter `capacityMaxWaitMs` cap, not the long quota wait
 14. Weekly (7d) exhaustion is held and retried like a 5h cap, up to `weeklyMaxWaitMs`, but only when an account's real reset lands inside the window; if the soonest reset is beyond it (or unknown), it returns 429 promptly with an honest message naming the soonest reset rather than spinning. Non-retryable 4xx errors still fail fast

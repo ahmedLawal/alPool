@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build Maxbar.app — menu-bar sleep toggle + hotspot auto-join + lid lock +
-# Claude and Codex routing switches. Works on arm64 Macs with Xcode CLT.
+# night mute + Claude and Codex routing switches. Works on arm64 Macs with Xcode CLT.
 # Output: ./Maxbar.app next to this script (NOT auto-installed — run the
 # "Install to /Applications" step below yourself; a build script that silently
 # kills and replaces a running app is rude on shared machines).
@@ -19,10 +19,13 @@ rm -rf "$APP"
 mkdir -p "$MACOS" "$RESOURCES"
 
 swiftc -O -parse-as-library -swift-version 6 -target arm64-apple-macos13.0 \
-  -o "$MACOS/Maxbar" Maxbar.swift WiFiExclusions.swift WiFiHandoff.swift \
-  -framework SwiftUI -framework AppKit
+  -o "$MACOS/Maxbar" Maxbar.swift WiFiExclusions.swift WiFiHandoff.swift NightMute.swift \
+  -framework SwiftUI -framework AppKit -framework CoreAudio
 
 cp Info.plist "$CONTENTS/Info.plist"
+# After editing Maxbar.svg: render it at 1024 px, resize into Maxbar.iconset (16 to
+# 512 pt, 1x and 2x), then: iconutil -c icns Maxbar.iconset -o Maxbar.icns
+cp Maxbar.icns "$RESOURCES/Maxbar.icns"
 cp claude-routing.py "$RESOURCES/claude-routing.py"
 cp codex-routing.py "$RESOURCES/codex-routing.py"
 

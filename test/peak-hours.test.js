@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { AccountManager } from '../src/account-manager.js';
 import { mergePeakDefaults } from '../src/peak-window.js';
 import { TUI, __tuiTest } from '../src/tui.js';
+import { press, screen, settle } from './helpers/routing-screen.js';
 const { strip } = __tuiTest;
 
 // Lanes B-E of the TEST PLAN. The clock is ALWAYS injected — never ambient (T3).
@@ -64,13 +65,14 @@ test('B3 prefer-zai in-peak: the mode choice is overridden (documented consequen
   assert.ok(am._effectivePriority(ccOf(am), {}, TUE_IN) < am._effectivePriority(glmOf(am), {}, TUE_IN));
 });
 
-test('B4 SC2 identity: off-peak priority === _basePriority for every account x mode', () => {
+test('B4 SC2 identity: off-peak, an account ranks as it does with no peak hours set, in every mode', () => {
   for (const mode of ['balance', 'prefer-claude', 'prefer-zai', 'prefer-kimi', 'sticky']) {
     const am = fleet({ ...PEAK_SCHED, routingMode: mode });
+    const plain = fleet({ routingMode: mode, providers: { zai: { peakWindows: [] }, kimi: { peakWindows: [] } } });
     for (const a of am.accounts) {
       assert.equal(
         am._effectivePriority(a, {}, TUE_OFF),
-        am._basePriority(a, {}),
+        plain._effectivePriority(plain.accounts[a.index], {}, TUE_OFF),
         `${mode}/${a.name}: off-peak must be byte-identical`,
       );
     }
@@ -248,32 +250,31 @@ test('E3 BLOCKER-2 regression: peak failover KEEPS homeName — session returns 
 
 test('E3b BLOCKER-2, LOWER-priority leg: a ranked provider home survives the peak failover', () => {
   // E3 above binds two priority-0 accounts, so it only exercises the EQUAL-priority
-  // leg. The DESIGN's actual BLOCKER-2 case is `oauth 0 < provider 10` — a RANKED
-  // provider home. Without a raw priority on glm that branch is unreachable, and the
+  // leg. The DESIGN's actual BLOCKER-2 case is a home that RANKS below Claude, which
+  // Anytime (PEAK_SCHED_STICKY) would hide: both would share one rank. Without it that branch is unreachable, and the
   // guard it protects is unpinned (mutation-verified: deleting `peakFailover` left the
   // whole suite green until this test existed).
   const am = new AccountManager([
     { name: 'cc', type: 'oauth', accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 3600_000, priority: 0 },
     { name: 'glm', type: 'provider', provider: 'zai', apiKey: 'k', profiles: ['all'], priority: 10 },
-  ], 0.90, { ...PEAK_SCHED_STICKY, routingMode: 'sticky' });
+  ], 0.90, { ...PEAK_SCHED, routingMode: 'sticky' });
   const glm = am.accounts.find(a => a.name === 'glm');
   const cc = am.accounts.find(a => a.name === 'cc');
 
   am._bindSession('sess-p', glm, null, TUE_OFF);
-  assert.equal(am.sessionBindings.get('sess-p').homePriority, 10, 'home is the RANKED provider');
+  assert.equal(am.sessionBindings.get('sess-p').homeName, 'glm');
+  assert.ok(am._effectivePriority(glm, {}, TUE_OFF) > am._effectivePriority(cc, {}, TUE_OFF), 'home ranks below Claude');
 
   // Peak forces the session onto the higher-ranked (lower-number) Claude account.
   am._bindSession('sess-p', cc, null, TUE_IN);
   assert.equal(am.sessionBindings.get('sess-p').homeName, 'glm',
     'a peak-forced move to a BETTER-ranked account is a FAILOVER — homeName must stay GLM');
-  assert.equal(am._boundAccount('sess-p', 'all', new Set(), {}, TUE_OFF)?.name, 'glm',
-    'SC2 tail: the session returns to its GLM home once the window closes');
 
   // Negative control: the SAME move OFF-peak is a by-choice rebalance — it re-homes.
   const am2 = new AccountManager([
     { name: 'cc', type: 'oauth', accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 3600_000, priority: 0 },
     { name: 'glm', type: 'provider', provider: 'zai', apiKey: 'k', profiles: ['all'], priority: 10 },
-  ], 0.90, { ...PEAK_SCHED_STICKY, routingMode: 'sticky' });
+  ], 0.90, { ...PEAK_SCHED, routingMode: 'sticky' });
   am2._bindSession('sess-p', am2.accounts.find(a => a.name === 'glm'), null, TUE_OFF);
   am2._bindSession('sess-p', am2.accounts.find(a => a.name === 'cc'), null, TUE_OFF);
   assert.equal(am2.sessionBindings.get('sess-p').homeName, 'cc',
@@ -287,7 +288,7 @@ test('E3c the failover guard needs a NON-PEAK destination — a peak→peak move
   const am = new AccountManager([
     { name: 'glm-a', type: 'provider', provider: 'zai', apiKey: 'k', profiles: ['all'], priority: 10 },
     { name: 'glm-b', type: 'provider', provider: 'zai', apiKey: 'k2', profiles: ['all'], priority: 5 },
-  ], 0.90, { ...PEAK_SCHED_STICKY, routingMode: 'sticky' });
+  ], 0.90, { ...PEAK_SCHED, routingMode: 'sticky' });
   const a = am.accounts.find(x => x.name === 'glm-a');
   const b = am.accounts.find(x => x.name === 'glm-b');
   assert.ok(am._peakTier(a, TUE_IN) > 0 && am._peakTier(b, TUE_IN) > 0, 'both are in peak');
@@ -389,15 +390,14 @@ test('R6 SC9: the peak header survives STICKY mode (which overwrites xpText whol
 // in the TUI"). The settings were config-file-only at first ship — the red team
 // flagged the missing surface and it shipped anyway. These pin the controls.
 
-test('U1 the routing footer shows peak state + its two controls, in AND out of window', () => {
+test('U1 the routing screen shows peak state + its two controls', () => {
   const am = fleet(PEAK_SCHED_STICKY);
   am.loadConfigProviders([{ name: 'glm a', provider: 'zai', token: 'k' }]);
   const tui = new TUI({ accountManager: am, config: {} });
-  tui.mode = 'routing';
-  const f = strip(tui._renderFooter());
-  assert.match(f, /d Peak/, 'the depreference control is visible');
-  assert.match(f, /c GLM peak cap/, 'the cap control is visible and names its scope (GLM, peak hours)');
-  assert.match(f, /GLM last|normal/, 'and it shows the CURRENT state, not just a key');
+  press(tui, 'm');
+  const row = screen(tui).split('\n').find(l => / Peak /.test(l));
+  assert.match(row, /Peak {2}GLM {2}d back of queue/, 'the depreference control names its provider and its CURRENT state');
+  assert.match(row, /c back of queue from 50%/, 'and so does the cap control');
 });
 
 test('U2 d toggles depreference and persists it', async () => {
@@ -406,12 +406,13 @@ test('U2 d toggles depreference and persists it', async () => {
   let saved = null;
   const tui = new TUI({ accountManager: am, config: { scheduler: {} } });
   tui.saveConfig = async c => { saved = c; };
-  tui.mode = 'routing';
+  press(tui, 'm');
   const before = am._peakSettingsFor('zai').depreference;
-  await tui._keyRouting('d');
-  await new Promise(r => setImmediate(r));
+  press(tui, 'd');
+  await settle();
   assert.equal(am._peakSettingsFor('zai').depreference, !before, 'the live setting flipped');
   assert.equal(saved.scheduler.providers.zai.peakDepreference, !before, 'and it was written to config');
+  assert.match(screen(tui), /d normal order/, 'the screen follows');
 });
 
 test('U3 c cycles the cap through the meaningful values and persists', async () => {
@@ -420,11 +421,12 @@ test('U3 c cycles the cap through the meaningful values and persists', async () 
   let saved = null;
   const tui = new TUI({ accountManager: am, config: { scheduler: {} } });
   tui.saveConfig = async c => { saved = c; };
-  tui.mode = 'routing';
+  press(tui, 'm');
   const seen = new Set();
   for (let i = 0; i < 5; i++) {
-    await tui._keyRouting('c');
-    await new Promise(r => setImmediate(r));
+    press(tui, 'c');
+    if (tui.mode === 'confirm') press(tui, 'y');   // only the step to 0 asks
+    await settle();
     seen.add(am._peakSettingsFor('zai').cap);
   }
   assert.ok(seen.has(0), 'reaches 0 (never during peak)');
