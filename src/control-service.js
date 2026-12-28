@@ -1,5 +1,12 @@
 import { sameAccountIdentity } from './oauth.js';
 import { routingOverview } from './routing-report.js';
+import { ACCOUNT_ORDER_VERSION, DEFAULT_ACCOUNT_ORDER, validAccountOrder } from './account-order.js';
+import {
+  CELL_VALUES, MOVE_ROWS, cellsFor, editTable, isNewInstall, newInstallMoveTable, readMoveTable,
+} from './move-table.js';
+import { CELL_LABEL, PROVIDER_LABEL, accountOrderText, readReportedSettings } from './routing-settings.js';
+import { PIN_DURATIONS, pinEndTime } from './routing-panel.js';
+import { safeText } from './pool-link.js';
 
 const ROUTING_MODES = new Set([
   'balance',
@@ -8,6 +15,7 @@ const ROUTING_MODES = new Set([
   'prefer-kimi',
   'sticky',
 ]);
+const PIN_DURATION_IDS = new Set(PIN_DURATIONS.map(d => d.id));
 
 export class ControlError extends Error {
   constructor(message, status = 400, code = 'invalid_command') {
@@ -82,6 +90,7 @@ export class ControlService {
           capacity: row.remote ? { session: cloudWindow('ses'), weekly: cloudWindow('wk') } : row.capacity };
       }),
       routingDiagnostics: routingOverview(status.routingAnalytics),
+      unusedCapacityNotices: this._unusedCapacityNotices(),
       pools: (status.pools || []).map(row => {
         const link = this.am.poolLinks?.find(l => l.name === row.name);
         const downTimes = [link?.probeDownAt, link?.downSince].filter(Number.isFinite);
@@ -98,6 +107,7 @@ export class ControlService {
           } : null,
           callerWindows: link?.status?.callerWindows || {},
           routingDiagnostics: routingOverview(link?.status?.routingAnalytics),
+          routingSettings: readReportedSettings(link?.status),
         };
       }),
       clientRouting,
@@ -111,6 +121,8 @@ export class ControlService {
         capabilities: {
           setClientRoute: Boolean(this.setClientRoute && clientRouting?.gateAvailable),
           setRoutingMode: true,
+          setAccountOrder: true,
+          setMoveTable: true,
           preferAccount: true,
           manageAccounts: true,
           setAccountCap: true,
@@ -142,8 +154,14 @@ export class ControlService {
         return { ok: true, message: 'Route updated for rc-gate clients on their next request.' };
       case 'set-routing-mode':
         return this._setRoutingMode(payload.mode);
+      case 'set-account-order':
+        return this._setAccountOrder(payload);
+      case 'set-move-table-cell':
+        return this._setMoveTableCell(payload.from, payload.to, payload.value);
+      case 'restore-move-table':
+        return this._restoreMoveTable();
       case 'set-preferred-account':
-        return this._setPreferredAccount(payload.name, payload.expiresAt ?? null);
+        return this._setPreferredAccount(payload.name, payload.expiresAt ?? null, payload.durationId ?? null);
       case 'set-provider-fallback':
         return this._setProviderFallback(payload.provider, payload.policy);
       case 'set-account-enabled':
@@ -217,7 +235,73 @@ export class ControlService {
     return this._success(`Routing mode set to ${mode}`);
   }
 
-  async _setPreferredAccount(name, expiresAt = null) {
+  async _setAccountOrder(payload) {
+    let order;
+    if (payload?.reset === true) {
+      order = {
+        version: ACCOUNT_ORDER_VERSION,
+        first: DEFAULT_ACCOUNT_ORDER.first,
+        providers: [...DEFAULT_ACCOUNT_ORDER.providers],
+      };
+    } else {
+      order = {
+        version: ACCOUNT_ORDER_VERSION,
+        first: payload?.first,
+        providers: Array.isArray(payload?.providers) ? payload.providers : null,
+        ...(payload?.zcode !== undefined && payload?.zcode !== null
+          ? { zcode: Array.isArray(payload.zcode) ? payload.zcode : null }
+          : {}),
+      };
+    }
+    if (!validAccountOrder(order)) {
+      throw new ControlError('Account order must specify a valid placement priority and all four providers.');
+    }
+    await this.persistConfig(null, { scheduler: { accountOrder: order } });
+    this.am.scheduler = { ...(this.am.scheduler || {}), accountOrder: order };
+    this.config.scheduler = { ...(this.config.scheduler || {}), accountOrder: order };
+    return this._success(`Account order set to ${accountOrderText(order)}`);
+  }
+
+  async _setMoveTableCell(from, to, value) {
+    if (!MOVE_ROWS.includes(from) || !MOVE_ROWS.includes(to) || from === to) {
+      throw new ControlError('Choose two different providers for a move-over cell.');
+    }
+    if (!CELL_VALUES.includes(value)) {
+      throw new ControlError(`Invalid move-over rule: ${value}`);
+    }
+    const table = editTable(this.am.scheduler || {}, from, to, value);
+    await this.persistConfig(null, { scheduler: { moveTable: table } });
+    this.am.scheduler = { ...(this.am.scheduler || {}), moveTable: table };
+    this.config.scheduler = { ...(this.config.scheduler || {}), moveTable: table };
+    return this._success(`${PROVIDER_LABEL[from]} → ${PROVIDER_LABEL[to]} set to ${CELL_LABEL[value]}`);
+  }
+
+  async _restoreMoveTable() {
+    if (isNewInstall(this.am.scheduler)) {
+      const table = newInstallMoveTable();
+      const mode = table.from ?? 'sticky';
+      await this.persistConfig(null, { scheduler: { routingMode: mode, moveTable: table } });
+      this.am.setProviderRoutingMode?.(mode);
+      this.am.scheduler.moveTable = table;
+      this.config.scheduler = { ...(this.config.scheduler || {}), routingMode: mode, moveTable: table };
+      return this._success('Routing restored to this install\'s default table');
+    }
+    const from = readMoveTable(this.am.scheduler)?.from;
+    if (from && ROUTING_MODES.has(from) && from !== (this.am.scheduler?.routingMode || 'sticky')) {
+      await this.persistConfig(null, { scheduler: { routingMode: from }, clearMoveTable: true });
+      this.am.setProviderRoutingMode?.(from);
+      delete this.am.scheduler.moveTable;
+      this.config.scheduler = { ...(this.config.scheduler || {}), routingMode: from };
+      delete this.config.scheduler.moveTable;
+      return this._success(`Routing restored to ${from}`);
+    }
+    await this.persistConfig(null, { clearMoveTable: true });
+    delete this.am.scheduler?.moveTable;
+    if (this.config.scheduler) delete this.config.scheduler.moveTable;
+    return this._success('Routing restored to preset rules');
+  }
+
+  async _setPreferredAccount(name, expiresAt = null, durationId = null) {
     if (name == null || name === '') {
       const routing = { ...this.config.routing, mode: 'automatic', preferredAccount: null };
       delete routing.pinExpiresAt;
@@ -226,19 +310,86 @@ export class ControlService {
       await this.persistConfig();
       return this._success('Automatic account selection enabled');
     }
+    let resolvedExpiresAt = null;
+    if (durationId != null && durationId !== '' && durationId !== 'forever') {
+      if (!PIN_DURATION_IDS.has(durationId)) {
+        throw new ControlError(`Invalid pin duration: ${durationId}`);
+      }
+      resolvedExpiresAt = pinEndTime(durationId);
+    } else if (expiresAt != null) {
+      if (typeof expiresAt !== 'number' || !Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
+        throw new ControlError('Pin expiration time must be a future timestamp.');
+      }
+      resolvedExpiresAt = expiresAt;
+    }
     const { account } = this._findAccount(String(name));
     if (account.type === 'provider' || !account.enabled) {
       throw new ControlError(`Claude account "${name}" must be enabled before it can be preferred.`);
     }
     const routing = { ...this.config.routing, mode: 'preferred', preferredAccount: account.name };
-    if (expiresAt != null) routing.pinExpiresAt = expiresAt;
+    if (resolvedExpiresAt != null) routing.pinExpiresAt = resolvedExpiresAt;
     else delete routing.pinExpiresAt;
     this.config.routing = routing;
-    if (!this.am.setRoutingMode('preferred', account.name, expiresAt ?? undefined)) {
+    if (!this.am.setRoutingMode('preferred', account.name, resolvedExpiresAt ?? undefined)) {
       throw new ControlError(`Could not prefer account "${name}".`);
     }
     await this.persistConfig();
     return this._success(`Routing now prefers "${account.name}" with automatic failover`);
+  }
+
+  _roomOn(family) {
+    const fam = a => (a.type === 'provider' ? a.provider : a.provider === 'codex' ? 'codex' : 'claude');
+    return (this.am.accounts || []).filter(a => {
+      if (fam(a) !== family || a.enabled === false || a.poolBenchedBy) return false;
+      if (a.exclusive || a.remoteAssignment?.exclusive) return false;
+      if (a.inFlight > 0 || (a.remote && (a._remoteInflightCount || 0) > 0)) return false;
+      try { return this.am._isAvailable?.(a, { peek: true }) === true; } catch { return false; }
+    });
+  }
+
+  _unusedCapacityNotices() {
+    const waiting = this.am.queueState?.waiting || [];
+    if (!waiting.length) return [];
+    const out = [];
+    const table = cellsFor(this.am.scheduler || {});
+    const couldUse = (to, ri = {}) => (ri.profile || 'claude') === 'all'
+      && (!ri.onlyProvider || ri.onlyProvider === to) && !ri.largeContext && !ri.pinAccount
+      && !(to === 'kimi' && ri.hasImage)
+      && !this.am._requiresAnthropicThinkingIntegrity?.(ri);
+    for (const to of ['zai', 'kimi']) {
+      const n = waiting.filter(tk => couldUse(to, tk.requestInfo)).length;
+      if (!n) continue;
+      const room = this._roomOn(to);
+      if (!room.length) continue;
+      const label = PROVIDER_LABEL[to];
+      const cloud = room.filter(a => a.remote).length;
+      const idle = `${room.length} ${label} idle${cloud ? ` (${cloud} cloud)` : ''}`;
+      if (table?.claude?.[to] === 'never') {
+        out.push(`Claude → ${label} is Never: ${idle}, ${n} waiting.`);
+        continue;
+      }
+      for (const link of this.am.poolLinks || []) {
+        const r = readReportedSettings(link.status);
+        const theirs = room.filter(a => a.remote?.link === link).length;
+        if (!theirs) continue;
+        const who = safeText(link.name);
+        if (r?.mode?.value === 'custom') {
+          if ((to === 'zai' ? r.moveTable?.cells?.claude?.zai : r.moveTable?.cells?.claude?.kimi) === 'never') {
+            out.push(`${who} cloud: Claude → ${label} is Never, ${theirs} idle there (set on the cloud).`);
+          }
+          continue;
+        }
+        if (this.am.scheduler?.routingMode === 'sticky' && this.am._claudeFallbackFor?.(to) === 'never') {
+          out.push(`${who} cloud: ${theirs} ${label} idle, barred here (edit the cloud's table).`);
+          continue;
+        }
+        const theirKey = to === 'zai' ? r?.claudeToGlm : r?.claudeToKimi;
+        if (r?.mode?.value === 'sticky' && !r.defaultTable && theirKey?.value === 'never') {
+          out.push(`${who} cloud: Claude → ${label} is Never, ${theirs} idle there (set on the cloud).`);
+        }
+      }
+    }
+    return out;
   }
 
   async _setProviderFallback(provider, policy) {

@@ -94,3 +94,15 @@ test('packaged app declares the principal macOS application class', () => {
   const info = readFileSync(new URL('../macos/Resources/Info.plist', import.meta.url), 'utf8');
   assert.match(info, /<key>NSPrincipalClass<\/key>\s*<string>NSApplication<\/string>/);
 });
+
+test('macOS routing tab exposes account order, move-over table, idle-provider warnings, timed pin, and wait reasons', () => {
+  const routing = readFileSync(new URL('../macos/Sources/alPoolApp/RoutingView.swift', import.meta.url), 'utf8');
+  const overview = readFileSync(new URL('../macos/Sources/alPoolApp/OverviewRoutingView.swift', import.meta.url), 'utf8');
+  assert.match(routing, /type: "set-account-order"/);
+  assert.match(routing, /type: "set-move-table-cell"/);
+  assert.match(routing, /type: "restore-move-table"/);
+  assert.match(routing, /durationId:/);
+  assert.match(routing, /snapshot\.unusedCapacityNotices/);
+  assert.match(overview, /Wait causes:/);
+  assert.match(overview, /recent\.waitReasons == true/);
+});

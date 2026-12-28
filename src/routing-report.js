@@ -85,8 +85,8 @@ export function buildRoutingReport(am, now) {
 export function routingOverview(report) {
   if (report?.version !== 1) return null;
   const service = {};
-  const counts = ['requests', 'timelyCompleted', 'queuedRequests', 'capacityDenied',
-    'weeklyDenied', 'sessionDenied', 'concurrencyDenied', 'unclassifiedDenied'];
+  const counts = ['requests', 'timelyCompleted', 'queuedRequests', 'stickyWaited', 'capacityWaited', 'networkWaited',
+    'capacityDenied', 'weeklyDenied', 'sessionDenied', 'concurrencyDenied', 'unclassifiedDenied'];
   for (const period of Object.keys(PERIODS)) {
     const row = report.service?.[period];
     if (!row || typeof row !== 'object') continue;
@@ -94,7 +94,7 @@ export function routingOverview(report) {
     for (const k of counts) {
       if (Number.isSafeInteger(row[k]) && row[k] >= 0) window[k] = row[k];
     }
-    for (const k of ['waitTargetMs', 'queuedWaitP95Ms']) {
+    for (const k of ['waitTargetMs', 'queuedWaitP95Ms', 'stickyLongestMs', 'capacityLongestMs']) {
       if (Number.isFinite(row[k]) && row[k] >= 0) window[k] = row[k];
     }
     if (typeof row.completeCoverage === 'boolean') window.completeCoverage = row.completeCoverage;

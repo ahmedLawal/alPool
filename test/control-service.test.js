@@ -198,3 +198,95 @@ test('native diagnostics distinguish dead probes from the last successful status
   am.poolLinks[0].probeDownAt = null;
   assert.equal(service.snapshot().pools[0].ok, true);
 });
+
+test('account order, move-over table, and timed pin commands validate and persist', async () => {
+  const { service, am, config } = fixture();
+  let lastPinExpiry = null;
+  am.setRoutingMode = (mode, name, expiresAt) => {
+    am.routingMode = mode;
+    am.preferredAccountName = name || null;
+    lastPinExpiry = expiresAt ?? null;
+    return true;
+  };
+
+  await service.execute({
+    type: 'set-account-order',
+    payload: { first: 'cloud', providers: ['zai', 'claude', 'codex', 'kimi'] },
+  });
+  assert.equal(am.scheduler.accountOrder.first, 'cloud');
+  assert.deepEqual(config.scheduler.accountOrder.providers, ['zai', 'claude', 'codex', 'kimi']);
+
+  await service.execute({ type: 'set-account-order', payload: { reset: true } });
+  assert.equal(am.scheduler.accountOrder.first, 'local');
+  assert.deepEqual(am.scheduler.accountOrder.providers, ['claude', 'codex', 'zai', 'kimi']);
+
+  await assert.rejects(
+    service.execute({ type: 'set-account-order', payload: { first: 'mars', providers: ['claude'] } }),
+    error => error instanceof ControlError && error.status === 400,
+  );
+
+  await service.execute({
+    type: 'set-move-table-cell',
+    payload: { from: 'claude', to: 'zai', value: 'never' },
+  });
+  assert.equal(am.scheduler.moveTable.cells.claude.zai, 'never');
+  assert.equal(config.scheduler.moveTable.cells.claude.zai, 'never');
+
+  await service.execute({ type: 'restore-move-table' });
+  assert.equal('moveTable' in am.scheduler, false);
+  assert.equal('moveTable' in config.scheduler, false);
+
+  await service.execute({
+    type: 'set-preferred-account',
+    payload: { name: 'claude', durationId: '4h' },
+  });
+  assert.equal(am.preferredAccountName, 'claude');
+  assert.ok(typeof lastPinExpiry === 'number' && lastPinExpiry > Date.now() + 3 * 3600_000);
+  assert.equal(config.routing.pinExpiresAt, lastPinExpiry);
+
+  await service.execute({ type: 'set-preferred-account', payload: { name: null } });
+  assert.equal('pinExpiresAt' in config.routing, false);
+});
+
+test('snapshot exposes wait reasons and idle-provider warnings without mutating accounts', () => {
+  const { service, am } = fixture();
+  am.scheduler = {
+    routingMode: 'sticky',
+    moveTable: {
+      version: 1,
+      from: 'sticky',
+      cells: {
+        claude: { zai: 'never', kimi: 'never', codex: 'when-out' },
+        zai: { claude: 'anytime', kimi: 'never', codex: 'when-out' },
+        kimi: { claude: 'anytime', zai: 'never', codex: 'when-out' },
+        codex: { claude: 'anytime', zai: 'never', kimi: 'never' },
+      },
+    },
+  };
+  am.queueState = { waiting: [{ requestInfo: { profile: 'all' } }] };
+  am._isAvailable = (a, opts) => opts?.peek === true && a.provider === 'zai';
+  am.getStatus = () => ({
+    accounts: am.accounts,
+    routingAnalytics: {
+      version: 1,
+      asOf: 1_800_000_000_000,
+      recent: {
+        state: 'tight', waitReasons: true, requests: 12, queuedRequests: 5,
+        stickyWaited: 4, capacityWaited: 1, networkWaited: 0,
+        stickyPending: 2, capacityPending: 1, pending: 3, oldestWaitMs: 4_000, observedMs: 900_000,
+      },
+      service: {
+        '1h': { requests: 20, queuedRequests: 6, stickyWaited: 4, capacityWaited: 2, networkWaited: 0 },
+      },
+    },
+  });
+
+  const snap = service.snapshot();
+  assert.equal(snap.routingDiagnostics.recent.waitReasons, true);
+  assert.equal(snap.routingDiagnostics.recent.stickyWaited, 4);
+  assert.equal(snap.routingDiagnostics.recent.capacityWaited, 1);
+  assert.equal(snap.routingDiagnostics.service['1h'].stickyWaited, 4);
+  assert.equal(snap.routingDiagnostics.service['1h'].capacityWaited, 2);
+  assert.equal(snap.unusedCapacityNotices.length, 1);
+  assert.match(snap.unusedCapacityNotices[0], /Claude → GLM is Never: 1 GLM idle, 1 waiting/);
+});

@@ -1114,57 +1114,6 @@ private struct UsageCapEditor: View {
     }
 }
 
-private struct RoutingView: View {
-    @EnvironmentObject private var model: AppModel
-    let snapshot: ControlSnapshot
-    private let modes = [
-        RoutingModeOption(id: "balance", label: "Balance all", detail: "Score every request across Claude, GLM and Kimi."),
-        RoutingModeOption(id: "prefer-claude", label: "Prefer Claude", detail: "Claude first; providers handle overflow."),
-        RoutingModeOption(id: "prefer-zai", label: "Prefer GLM", detail: "GLM first; Claude and Kimi handle overflow."),
-        RoutingModeOption(id: "prefer-kimi", label: "Prefer Kimi", detail: "Kimi first; Claude and GLM handle overflow."),
-        RoutingModeOption(id: "sticky", label: "One account per session", detail: "Keep each session on its starting account."),
-    ]
-
-    var body: some View {
-        Form {
-            ClientRouteSection(snapshot: snapshot)
-            Section("Routing mode") {
-                ForEach(modes) { mode in
-                    Button {
-                        Task { await model.send(.init(type: "set-routing-mode", payload: .init(mode: mode.id))) }
-                    } label: {
-                        HStack {
-                            VStack(alignment: .leading) {
-                                Text(mode.label).foregroundStyle(.primary)
-                                Text(mode.detail).font(.caption).foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            if snapshot.routingMode == mode.id { Image(systemName: "checkmark.circle.fill").foregroundStyle(.tint) }
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.vertical, 4)
-                }
-            }
-
-            Section("Manual Claude preference") {
-                Picker("Preferred account", selection: Binding(
-                    get: { snapshot.routing.preferredAccount ?? "" },
-                    set: { value in Task { await model.send(.init(type: "set-preferred-account", payload: .init(name: value.isEmpty ? nil : value))) } }
-                )) {
-                    Text("Automatic").tag("")
-                    ForEach(snapshot.accounts.filter { $0.type != "provider" && $0.enabled && $0.canManageLocally }) { account in
-                        Text(account.name).tag(account.name)
-                    }
-                }
-            }
-        }
-        .formStyle(.grouped)
-        .navigationTitle("Routing")
-    }
-}
-
 private struct UpdatesView: View {
     @EnvironmentObject private var model: AppModel
     let snapshot: ControlSnapshot
@@ -1487,10 +1436,4 @@ private extension ControlSnapshot {
     var routingMode: String {
         routing.providerMode ?? "balance"
     }
-}
-
-private struct RoutingModeOption: Identifiable {
-    let id: String
-    let label: String
-    let detail: String
 }

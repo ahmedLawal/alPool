@@ -16,6 +16,8 @@ public struct ControlSnapshot: Decodable, Sendable {
     public let callerWindows: [String: PersonWindows]?
     public let pools: [PoolInfo]?
     public let routingDiagnostics: RoutingDiagnostics?
+    public let routingSettings: RoutingSettingsInfo?
+    public let unusedCapacityNotices: [String]?
     public let version: VersionInfo?
     public let upstreamSync: UpstreamSyncInfo?
     public let selfUpdate: SelfUpdateInfo?
@@ -95,6 +97,7 @@ public struct VersionInfo: Decodable, Sendable {
 public struct RoutingInfo: Decodable, Sendable {
     public let mode: String
     public let preferredAccount: String?
+    public let pinExpiresAt: Double?
     public let providerMode: String?
     public let crossProviderFallbackPolicy: String?
 }
@@ -169,6 +172,8 @@ public struct ControlInfo: Decodable, Sendable {
 public struct Capabilities: Decodable, Sendable {
     public let setClientRoute: Bool?
     public let setRoutingMode: Bool
+    public let setAccountOrder: Bool?
+    public let setMoveTable: Bool?
     public let preferAccount: Bool
     public let manageAccounts: Bool
     public let setAccountCap: Bool?
@@ -309,6 +314,15 @@ public struct ControlCommand: Encodable, Sendable {
         public var provider: String?
         public var policy: String?
         public var capUtilization: Double?
+        public var first: String?
+        public var providers: [String]?
+        public var zcode: [String]?
+        public var reset: Bool?
+        public var from: String?
+        public var to: String?
+        public var value: String?
+        public var durationId: String?
+        public var expiresAt: Double?
 
         public init(
             mode: String? = nil,
@@ -317,7 +331,16 @@ public struct ControlCommand: Encodable, Sendable {
             enabled: Bool? = nil,
             provider: String? = nil,
             policy: String? = nil,
-            capUtilization: Double? = nil
+            capUtilization: Double? = nil,
+            first: String? = nil,
+            providers: [String]? = nil,
+            zcode: [String]? = nil,
+            reset: Bool? = nil,
+            from: String? = nil,
+            to: String? = nil,
+            value: String? = nil,
+            durationId: String? = nil,
+            expiresAt: Double? = nil
         ) {
             self.mode = mode
             self.name = name
@@ -326,6 +349,15 @@ public struct ControlCommand: Encodable, Sendable {
             self.provider = provider
             self.policy = policy
             self.capUtilization = capUtilization
+            self.first = first
+            self.providers = providers
+            self.zcode = zcode
+            self.reset = reset
+            self.from = from
+            self.to = to
+            self.value = value
+            self.durationId = durationId
+            self.expiresAt = expiresAt
         }
     }
 

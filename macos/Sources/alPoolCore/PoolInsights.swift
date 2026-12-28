@@ -32,6 +32,7 @@ public struct PoolInfo: Decodable, Identifiable, Sendable {
     public let lastError: String?
     public let health: PoolLinkHealth?
     public let routingDiagnostics: RoutingDiagnostics?
+    public let routingSettings: ReportedRoutingSettings?
     public let callerWindows: [String: PersonWindows]?
     /// The linked pool's accounts as of its last status poll.
     public let accounts: [PoolAccountLoad]?
