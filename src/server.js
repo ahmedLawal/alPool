@@ -2492,6 +2492,7 @@ async function forwardRequest(
 
   let openAIRequest;
   let codexCacheKey;
+  const codexModel = openAI ? (account.quota?.codexModels ?? account.codexModels)?.find(m => m.slug === openAIModel) : null;
   if (openAI) {
     try {
       if (nativeCodex && requestInfo.codexCacheThreadId) {
@@ -2504,6 +2505,7 @@ async function forwardRequest(
       }
       openAIRequest = toOpenAIRequest(JSON.parse(body.toString()), openAIModel, {
         native: nativeCodex, priorSearches: requestInfo.webSearchesInTurn, promptCacheKey: codexCacheKey,
+        verbosity: codexModel?.defaultVerbosity,
       });
     } catch (error) {
       res.off('close', onClientClose);
@@ -2636,7 +2638,7 @@ async function forwardRequest(
       if (openAI) upstreamRes = await fromOpenAIResponse(upstreamRes, {
         model: requestInfo.model, stream: requestInfo.stream, upstreamModel: openAIModel, trace: requestInfo._service,
         upstreamEffort: openAIRequest.body.reasoning?.effort,
-        defaultEffort: (account.quota?.codexModels ?? account.codexModels)?.find(m => m.slug === openAIModel)?.defaultEffort,
+        defaultEffort: codexModel?.defaultEffort,
         toolNames: openAIRequest.toolNames, webSearch: openAIRequest.webSearch,
       });
     } finally {
